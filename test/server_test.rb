@@ -167,4 +167,17 @@ class ServerTest < Minitest::Test
     status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
     assert_equal 404,status
   end
+
+  def test_requests_without_a_seed_sample_with_their_own
+    @server.instance_variable_set(:@seed, nil)
+    seeds = Array.new(4) do
+      seed = nil
+      request({messages: [{role: 'user', content: 'Hi'}]}, pieces: ['x']) { |_, s, _| seed = s }
+      seed
+    end
+    assert seeds.all?(Integer)
+    assert_equal 4, seeds.uniq.size
+    request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
+    assert_equal 7, seeds.last
+  end
 end
