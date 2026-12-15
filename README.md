@@ -1,4 +1,4 @@
-**MacOS port is available in the [macOS](https://github.com/kazuho/citron/tree/macOS#readme) branch.**
+**Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citron/wiki).**
 
 # Citron
 
@@ -89,6 +89,6 @@ echo 'What is the purpose of HTTP caching?' | bin/citron --model "$model"
 
 ### Any plan to support other models or video cards?
 
-No. But you can fork the repository and have an AI agent adjust the code.
+No. But you can fork the repository and have an AI agent adjust the code. Forks are listed on the [wiki](https://github.com/kazuho/citron/wiki).
 
 Citron takes a minimalist approach. It is easy for the agents to vibe code support for new models or GLSL shaders optimized for each deployment.
