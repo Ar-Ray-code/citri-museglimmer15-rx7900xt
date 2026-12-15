@@ -50,6 +50,19 @@ class PromptCacheTest < Minitest::Test
     cache.cached_tokens
   end
 
+  def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
+    [31,511,1025,3969].each do |tokens|
+      modes = Citron::Qwen4PromptGraph.tail_modes(4096,tokens)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_includes widths, 3968
+      assert_includes widths, 1024
+      assert_includes widths, 256
+      assert_equal slots.uniq, slots
+      assert_empty slots & [Citron::Compute::SAVE_STATE,Citron::Compute::LOAD_STATE]
+    end
+  end
+
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
     with_cache do |cache|
       %w[A B C D].each { |k| assert_equal 0,warm(cache,[1,k,3],k) }
