@@ -93,16 +93,21 @@ vk.open((select_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__
       vk.check(vk.run(ctx))
       full,tail = length.divmod(4)
       count = [full,keep].min
-      score = arena[op_scores*4,full*4].unpack('e*')
-      abort "selector pool scores differ at #{length}" if full>keep && arena[select_scores*4,full*4] != arena[op_scores*4,full*4]
-      expected = (0...full).to_a
-      if full>keep
-        top = expected.sort_by { |i| [-score[i],i] }.first(keep)
-        above,tied = top.partition { |i| score[i]>score[top.last] }
-        expected = above.sort + tied.sort
+      # The two paths compute pool scores in different kernels, whose rounding
+      # may differ (as under RADV), so each selection is checked against the
+      # CPU order of its own scores.
+      order = lambda do |at|
+        score = arena[at*4,full*4].unpack('e*')
+        expected = (0...full).to_a
+        if full>keep
+          top = expected.sort_by { |i| [-score[i],i] }.first(keep)
+          above,tied = top.partition { |i| score[i]>score[top.last] }
+          expected = above.sort + tied.sort
+        end
+        expected+[full]
       end
-      abort "wrong generic pools at #{length}" unless arena[op_sel*4,(count+1)*4].unpack('L*') == expected+[full]
-      abort "wrong selected pools at #{length}" unless arena[select_sel*4,(count+1)*4].unpack('L*') == expected+[full]
+      abort "wrong generic pools at #{length}" unless arena[op_sel*4,(count+1)*4].unpack('L*') == order.(op_scores)
+      abort "wrong selected pools at #{length}" unless arena[select_sel*4,(count+1)*4].unpack('L*') == order.(select_scores)
       abort "wrong selected length at #{length}" unless arena[select_last*4,4].unpack1('L') == count*4+tail-1
     end
   end
