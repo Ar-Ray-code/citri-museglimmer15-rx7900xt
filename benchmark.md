@@ -2,14 +2,14 @@
 
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
-At `d21ecfb`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
+At `595609a`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 4,556.5 | 169.66 | 4,550.0 | 233.08 |
-| Python | 4,552.9 | 172.41 | 4,536.3 | 294.72 |
+| English | 4,568.3 | 178.02 | 4,565.9 | 232.34 |
+| Python | 4,571.2 | 170.48 | 4,567.3 | 304.16 |
 
-All responses returned the three requested codes, and every response was identical to the one at `96819db`. Ordinary decode runs gave 167.4–174.7 tokens/s on English and 167.1–183.2 on Python, within the two groups described below; DFlash2 runs on the same code vary by a few percent (a second Python run gave 306.41). Image support (`33e70db`) had slowed greedy DFlash2 to 214–223 tokens/s on English: its rotary positions were one more input per graph group, and each input cost a pipeline barrier per round. Since `36db7c0`, a run uploads all its inputs between one pair of barriers, and `d21ecfb` no longer copies the rotary positions at each round's commit.
+All responses returned the three requested codes, and every response was identical to the one at `96819db`. Ordinary decode runs gave 172.7–182.5 tokens/s on English and 167.8–181.1 on Python, within the two groups described below; DFlash2 runs vary by a few percent (other Python runs on these fixes gave 294.72 and 306.41). Image support (`33e70db`) had slowed greedy DFlash2 to 214–223 tokens/s on English: its rotary positions were one more input per graph group, and each input cost a pipeline barrier per round. Since `36db7c0`, a run uploads all its inputs between one pair of barriers, and `d21ecfb` no longer copies the rotary positions at each round's commit. Prefill remains about 1% below the commit before image support (4,611–4,620 tokens/s for `5e44c20` in alternating English runs): `595609a` builds text-only rotary positions from one range, but about 60 ms of the remaining difference is still spent computing them, and the rest is spread over the GPU kernels.
 
 ### Changes at `96819db`
 
