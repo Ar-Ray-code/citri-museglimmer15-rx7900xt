@@ -83,7 +83,11 @@ module Citron
     def self.tail_modes(batch, tokens=nil)
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
-      [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+      modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
+      return modes unless batch == 4096 && tokens
+      # A cached graph outlives its first prompt. Keep the largest aligned
+      # remainder and progressively smaller tiles to avoid repeated 32-row runs.
+      (modes + [[batch-128,25],[1024,26],[256,27]]).uniq(&:first).sort_by { |width,_| -width }
     end
 
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)
