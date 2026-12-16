@@ -310,7 +310,8 @@ module Citron
       Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
       @tokens.slice!(position..)
       @position = position
-      @tokens ? @rope.sync(@tokens) : @rope.truncate(position)
+      # The history only shortens here, so the positions it keeps are unchanged.
+      @rope.truncate(position)
       @embedding.restore(history || @initial_history)
       @penalty_history = Images.plain(@tokens.last(Sampling::HISTORY)) if @penalty_history
       @pending = @deferred_restore = nil

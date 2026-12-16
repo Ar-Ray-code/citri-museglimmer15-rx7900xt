@@ -84,8 +84,10 @@ module Citron
 
     def size = @ids.size
 
+    # In place: a verification round drops a few rows from a table that grows
+    # with the context, which a copy of the rest would make O(context).
     def truncate(n)
-      @table = @table.byteslice(0, n*WORDS*4)
+      @table.bytesplice(n*WORDS*4..., '') if @table.bytesize > n*WORDS*4
       @ids.slice!(n..)
     end
 
