@@ -2,14 +2,18 @@
 
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
-At `96819db`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
+At `d21ecfb`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 4,556.2 | 180.27 | 4,558.2 | 234.54 |
-| Python | 4,554.2 | 176.85 | 4,542.9 | 303.25 |
+| English | 4,556.5 | 169.66 | 4,550.0 | 233.08 |
+| Python | 4,552.9 | 172.41 | 4,536.3 | 294.72 |
 
-Both modes used prefill batch 4,096; DFlash2 used the Q8_0 drafter with adaptive verification. All four responses returned the three requested codes. The previous README figures were measured at `8ecd8fb`. As a same-session control on the same card, `8ecd8fb` gave 4,564.3, 176.31, 4,080.2 and 207.36 on English, and 4,557.7, 171.19, 4,094.8 and 301.38 on Python (ordinary cells again medians of four runs).
+All responses returned the three requested codes, and every response was identical to the one at `96819db`. Ordinary decode runs gave 167.4–174.7 tokens/s on English and 167.1–183.2 on Python, within the two groups described below; DFlash2 runs on the same code vary by a few percent (a second Python run gave 306.41). Image support (`33e70db`) had slowed greedy DFlash2 to 214–223 tokens/s on English: its rotary positions were one more input per graph group, and each input cost a pipeline barrier per round. Since `36db7c0`, a run uploads all its inputs between one pair of barriers, and `d21ecfb` no longer copies the rotary positions at each round's commit.
+
+### Changes at `96819db`
+
+At `96819db`, the same runs gave 4,556.2, 180.27, 4,558.2 and 234.54 on English, and 4,554.2, 176.85, 4,542.9 and 303.25 on Python. Both modes used prefill batch 4,096; DFlash2 used the Q8_0 drafter with adaptive verification. All four responses returned the three requested codes. The previous README figures were measured at `8ecd8fb`. As a same-session control on the same card, `8ecd8fb` gave 4,564.3, 176.31, 4,080.2 and 207.36 on English, and 4,557.7, 171.19, 4,094.8 and 301.38 on Python (ordinary cells again medians of four runs).
 
 Single ordinary decode runs fell into two groups near 168 and 185 tokens/s on both builds: 167.9–184.6 on English and 168.1–179.3 on Python for `8ecd8fb`, and 168.8–185.0 and 167.4–185.1 for `96819db`. The ordinary decode path is unchanged; the medians differ within that spread.
 
