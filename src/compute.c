@@ -122,7 +122,10 @@ int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
-static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
+// CPU-written arenas and readback spans live in system memory: the arena is
+// copied to device memory by citron_upload, so staging it in VRAM would hold a
+// second copy there while it loads, and the CPU writes cached memory faster.
+static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -139,9 +142,7 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
-        // The resident buffer handles GPU arithmetic. Readback spans also
-        // carry tens of KiB of features per accepted token back to the CPU.
-        int score=transfer ? 2*cached + !local : local;
+        int score=2*cached + !local;
         if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -208,7 +209,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
-int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int host_staging) {
+int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -288,9 +289,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    // An arena that citron_upload copies to device memory is staged in
-    // system memory, so loading it does not hold a second copy in VRAM.
-    CHECK(create_mapped_buffer(c,bytes,host_staging));
+    CHECK(create_mapped_buffer(c,bytes));
     if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
     uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
     VkDescriptorSetLayoutBinding binding[8];
@@ -509,7 +508,7 @@ int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     c->buffer=VK_NULL_HANDLE;
     c->memory=VK_NULL_HANDLE;
     c->mapped=NULL;
-    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes,1);
+    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
             if (!(spans[i].device>>32))
