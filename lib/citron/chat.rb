@@ -1,11 +1,16 @@
+require 'base64'
 require 'json'
 require 'securerandom'
 require_relative 'sampling'
 
 module Citron
-  # Text turns and function calls in the Qwen4 GGUF chat template.
+  # Text turns, images and function calls in the Qwen4 GGUF chat template.
   class Chat
+    IMAGE = '<|vision_start|><|image_pad|><|vision_end|>'
     attr_reader :tools
+
+    # The bytes of each image in the last prompt, in order of appearance.
+    attr_reader :images
 
     def initialize(messages, tools, choice)
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
@@ -31,18 +36,21 @@ module Citron
         header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
+      @images = []
       turns = @messages.map do |msg|
         raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
         content = msg['content']
         if content.is_a?(Array)
           content = content.map do |part|
-            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash) && part['type'] == 'text'
-            checked(part['text'])
+            raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash) && %w[text image_url].include?(part['type'])
+            next checked(part['text']) if part['type'] == 'text'
+            @images << image_bytes(part['image_url'])
+            IMAGE
           end.join
         end
         content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
-        content = checked(content)
+        content = checked(content) unless msg['content'].is_a?(Array)
         if role == 'assistant'
           content = "<think>#{checked(msg.fetch('reasoning_content','')).strip}</think>#{content.strip}"
           calls = msg.fetch('tool_calls', [])
@@ -86,7 +94,16 @@ module Citron
     def checked(text)
       raise ArgumentError, 'expected text message content' unless text.is_a?(String)
       raise ArgumentError, 'message contains a reserved turn delimiter' if text.match?(/<\|(?:im_start|im_end|endoftext)\|>/)
+      raise ArgumentError, 'message contains a reserved media marker' if text.match?(/<\|(?:vision|image|video|audio)_[a-z]+\|>/)
       text
+    end
+
+    # Images arrive inline as data URLs: the server fetches nothing.
+    def image_bytes(image)
+      url = image.is_a?(Hash) ? image['url'] : image
+      match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url.to_s)
+      raise ArgumentError, 'expected an image as a base64 data URL' unless match
+      Base64.decode64(match[1])
     end
 
     def render_call(call)

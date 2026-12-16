@@ -86,7 +86,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
+                   mmproj: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -98,13 +98,15 @@ module Citron
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
+      @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,images:@images)
       @slot = Mutex.new
       @created = Time.now.to_i
     end
 
     def close
       @cache.close
+      @images&.close
       Vocab.close(@vocab)
     end
 
@@ -198,6 +200,7 @@ module Citron
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = Vocab.tokens(@vocab, text)
+      ids = with_images(ids, conversation.images) if chat
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
@@ -276,6 +279,15 @@ module Citron
       message[:content] = nil if message[:tool_calls] && message[:content].empty?
       choice = chat ? {message: message} : {text: message[:content]}
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
+    end
+
+    # Each <|image_pad|> of an image part becomes that image's tokens.
+    def with_images(ids, images)
+      return ids if images.empty?
+      raise ArgumentError, 'images need a server started with --mmproj' unless @images
+      raise ArgumentError, 'image markers do not match the images' unless ids.count(Images::TOKEN) == images.size
+      expanded = images.map { |bytes| @images.ids(bytes) }
+      ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
     def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
