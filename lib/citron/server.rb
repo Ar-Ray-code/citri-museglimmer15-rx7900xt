@@ -175,7 +175,7 @@ module Citron
 
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+       modalities: {vision: !!@images, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
