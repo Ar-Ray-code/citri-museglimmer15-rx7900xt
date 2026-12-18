@@ -121,6 +121,32 @@ class PromptCacheTest < Minitest::Test
     assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
   end
 
+  # Checkpoints thin out with distance from the tail. The kept set stays valid
+  # as the tail advances, so a dropped position is never needed again, and a
+  # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
+  def test_checkpoints_thin_out_geometrically_from_the_tail
+    spacing = Citron::PromptCache::SPACING
+    growth = Citron::PromptCache::GROWTH
+    thin = Citron::PromptCache.method(:thin_checkpoints)
+    {32 => 12, 128 => 16}.each do |blocks,limit|
+      set = []
+      tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
+      tails.each do |tail|
+        kept = thin.(set,tail)
+        assert_empty kept - set
+        set = kept << tail
+        # Every later tail accepts the current set without changes.
+        assert_equal set - [tail], thin.(set - [tail],tail) if tail == tails.last
+      end
+      tail = tails.last
+      assert_operator set.size, :<=, limit
+      (spacing...tail).step(997) do |r|
+        nearest = ([0] + set.select { |n| n <= r }).max
+        assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
+      end
+    end
+  end
+
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
     open = ->(*, **, &ready) { ready.call(Target.new) }

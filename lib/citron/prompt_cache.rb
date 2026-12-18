@@ -58,11 +58,10 @@ module Citron
   # device, including any accepted draft tokens. Checkpoints only belong to this history.
   class PromptCache
     SPACING = 8192
-    MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 1024,
                    storage: :ram, images: nil)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
@@ -305,14 +304,30 @@ module Citron
       @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes)
     end
 
+    # The gap between neighboring checkpoints may grow with their distance from
+    # the tail: at most max(SPACING, GROWTH*(tail-newer)), with position 0 as an
+    # implicit checkpoint. Allowances only grow as the tail advances, so a
+    # dropped position is never needed again, and rewinding d tokens re-prefills
+    # at most max(SPACING, GROWTH*d) tokens.
+    GROWTH = 0.5
+    def self.thin_checkpoints(positions, tail)
+      kept = [tail]
+      older = positions.select { |n| n < tail }.sort.reverse
+      older.each_with_index do |n,i|
+        kept << n if kept.last - (older[i+1] || 0) > [SPACING, GROWTH*(tail-kept.last)].max
+      end
+      kept.drop(1)
+    end
+
     def checkpoint(position)
-      kept = @checkpoints.select { |n,_| n % SPACING == 0 }
+      survivors = PromptCache.thin_checkpoints(@checkpoints.keys,position)
+      kept = @checkpoints.select { |n,_| survivors.include?(n) }
       bytes = state_bytes
       if bytes > @budget
         self.checkpoints = kept
         return
       end
-      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes > @budget)
+      kept.shift while !kept.empty? && (kept.size+1)*bytes + parked_bytes > @budget
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
