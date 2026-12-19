@@ -383,7 +383,9 @@ module Citron
 
     # OPS with each norm unit's run of generic ops replaced by its
     # muse_norm_scalar dispatch (addresses through RESOLVE, once placed).
-    def fuse_norm_units(ops, resolve = nil)
+    # ROWS > 1: verification windows and the drafter's block, as direct
+    # dispatches with one workgroup row per token row.
+    def fuse_norm_units(ops, resolve = nil, rows: 1)
       return ops if @norm_units.empty?
       starts = @norm_units.to_h { |first, last, count, params| [first.object_id, [last, count, params]] }
       kernel = prompt_kernel('muse_norm_scalar')
@@ -398,10 +400,22 @@ module Citron
         end
         raise 'norm unit ops were rewritten' unless ops[i+count-1].equal?(last)
         params = params.map(&resolve) if resolve
-        result << [kernel, 1, params + Array.new(16 - params.size, 0)]
+        if rows == 1
+          result << [kernel, 1, params + Array.new(16 - params.size, 0)]
+        else
+          # Token-local operands: the branch, residual, sum and Q8 out.
+          strides = [params[0], params[2], params[3], params[5]].map { |addr| addr.zero? ? 0 : @strides.fetch(addr) }
+          result << [:direct, nil, [kernel, (params + strides).fill(0, 13...16).pack('L16'), 1, rows]]
+        end
         i += count
       end
       result
+    end
+
+    # Verification windows and the drafter's block run the norm units too.
+    def prompt_operations
+      return super unless @batch.between?(2, 16)
+      fuse_norm_units(super, rows: @batch)
     end
 
     def extra_placement_schedules

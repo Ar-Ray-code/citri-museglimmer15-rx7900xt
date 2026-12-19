@@ -22,7 +22,11 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 // residual stream out, or 0; norm_weight: the next norm's weight, or 0 for
 // none; qx: the Q8 out; post_eps, eps: the two norms' epsilons as float
 // bits (eps 0: no norm); width: a multiple of 32, at most 8,192.
-layout(push_constant) uniform Params { uint branch,branch_weight,residual,sum,norm_weight,qx,post_eps,eps,width; } p;
+// Prompt rows (verification windows, the drafter's block): workgroup row y
+// is token row y, and the token-local operands advance by their strides.
+layout(push_constant) uniform Params { uint branch,branch_weight,residual,sum,norm_weight,qx,post_eps,eps,width,
+    branch_stride,residual_stride,sum_stride,qx_stride; } p;
+uint branch, residual, sum, qx;
 #define MAX_PARTS 8
 #define MAX_BLOCKS 256
 shared float block_sum[MAX_BLOCKS], block_peak[MAX_BLOCKS];
@@ -59,7 +63,11 @@ vec2 reduce_blocks(uint blocks) {
 float norm_weight(uint i) { return p.norm_weight!=0 ? readf(p.norm_weight+i) : 1.0; }
 
 void main() {
-    uint tid=gl_LocalInvocationIndex, blocks=p.width/32;
+    uint tid=gl_LocalInvocationIndex, blocks=p.width/32, token=gl_WorkGroupID.y;
+    branch=p.branch+token*p.branch_stride;
+    residual=p.residual+token*p.residual_stride;
+    sum=p.sum+token*p.sum_stride;
+    qx=p.qx+token*p.qx_stride;
     // Without wave64 the trees would differ: poison the output.
     float poison=gl_SubgroupSize==64 ? 0.0 : uintBitsToFloat(0x7fc00000u);
     bool head=tid%32==0;
@@ -68,9 +76,9 @@ void main() {
     float v[MAX_PARTS], x[MAX_PARTS], nw[MAX_PARTS];
     [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
         uint i=min(1024*k+tid,p.width-1);
-        x[k]=readf(p.residual+i);
+        x[k]=readf(residual+i);
         nw[k]=norm_weight(i);
-        if(p.branch!=0) v[k]=readf(p.branch+i);
+        if(p.branch!=0) v[k]=readf(branch+i);
     }
     float inv=0;
     if(p.branch!=0) {
@@ -101,11 +109,11 @@ void main() {
         uint i=1024*k+tid;
         // Whole Q8 blocks of 32 threads leave together.
         if(i>=p.width) break;
-        if(p.sum!=0) w[p.sum+i]=floatBitsToUint(v[k]);
+        if(p.sum!=0) w[sum+i]=floatBitsToUint(v[k]);
         float y=v[k]*nw[k]*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int total=subgroupClusteredAdd(code,32);
-        uint q=p.qx+(i/32)*10, bits=uint(code)&255u;
+        uint q=qx+(i/32)*10, bits=uint(code)&255u;
         uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
         if(lane==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
         if(lane%4==0) w[q+1+lane/4]=packed;
