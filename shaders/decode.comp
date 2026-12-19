@@ -506,8 +506,18 @@ void quant_stats() {
     }
 }
 void quant_scale() {
+    // Sixteen blocks' loads issue before their additions, which keep the
+    // order of a plain strided loop (block lane, lane+64, ...).
     float total=0, peak=0;
-    for(uint j=lane;j<p.c;j+=64) { total+=readf(p.a+2*j); peak=max(peak,readf(p.a+2*j+1)); }
+    for(uint j0=lane;j0<p.c;j0+=1024) {
+        float s[16], m[16];
+        for(uint u=0;u<16;u++) {
+            uint j=min(j0+64*u,p.c-1);
+            s[u]=readf(p.a+2*j);
+            m[u]=readf(p.a+2*j+1);
+        }
+        for(uint u=0;u<16;u++) if(j0+64*u<p.c) { total+=s[u]; peak=max(peak,m[u]); }
+    }
     total=sum64(total);
     peak=max64(peak);
     float inverse=p.d!=0 ? inversesqrt(total/float(p.e)+uintBitsToFloat(p.d)) : 1.0;
