@@ -2,46 +2,46 @@
 
 ## Muse Glimmer 1.5 DFlash2 on the RX 7900 XTX
 
-Branch `muse-glimmer` at `5ca19b3`, Meta's drafter, greedy, 200 output tokens, an 8,192-token context. Rates are emitted tokens/s.
+Branch `muse-glimmer` at `587a3a3`, Meta's drafter, greedy, 200 output tokens, an 8,192-token context. Rates are emitted tokens/s.
 
-| Prompt | Before `fd05074` | `fa40a9f` | `5ca19b3` | Tokens per round |
-| --- | ---: | ---: | ---: | ---: |
-| code-high | 97.2 | 116.1 | 118.3 | 3.98 |
-| code-low | 81.0 | 101.2 | 105.4 | 3.49 |
-| math-high | 125.9 | 175.1 | 184.9 | 6.22 |
-| math-low | 116.4 | 142.5 | 147.4 | 4.85 |
-| prose-high | 71.5 | 81.5 | 83.3 | 2.73 |
-| prose-low | 68.1 | 79.9 | 86.4 | 2.80 |
+| Prompt | Before `fd05074` | `fa40a9f` | `5ca19b3` | `587a3a3` | Tokens per round |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| code-high | 97.2 | 116.1 | 118.3 | 128.7 | 3.98 |
+| code-low | 81.0 | 101.2 | 105.4 | 110.5 | 3.32 |
+| math-high | 125.9 | 175.1 | 184.9 | 180.3 | 5.53 |
+| math-low | 116.4 | 142.5 | 147.4 | 162.4 | 4.98 |
+| prose-high | 71.5 | 81.5 | 83.3 | 94.6 | 2.80 |
+| prose-low | 68.1 | 79.9 | 86.4 | 76.5 | 2.21 |
 
-A round reads the target's 14.9 GB of weights once and the drafter's 2.47 GB once (its layers and the target's output head), about 22.3 ms at 780 GB/s (about 220 tokens/s at five tokens per round). It now takes about 32.5 ms: drafting 5.9 ms (5.05 ms per run) and verification 26.6 ms. `CITRON_PROFILE_VERIFY_WIDTH=8` times one width's dispatches (plain `CITRON_PROFILE` times decode).
+Since `a101f21` verification computes each projection as decode does, so the greedy texts diverge from earlier runs' at near-ties and the tokens per round change with them (math-high 6.22 to 5.53, prose-low 2.80 to 2.21); the time per round is the comparable figure. A round reads the target's 14.9 GB of weights once and the drafter's 2.47 GB once, about 22.3 ms at 780 GB/s. It takes about 29.9 ms: drafting 5.9 ms and verification 23.0-24.1 ms (26.6 ms at `5ca19b3`). `CITRON_PROFILE_VERIFY_WIDTH=8` times one width's dispatches (plain `CITRON_PROFILE` times decode).
 
-Verification at width 8 and 2,000 positions, per round (timestamps):
+Verification at width 8 and 2,000 positions, per layer (timestamps; 52 layers, about 460 us each):
 
-| Component | Time | Bytes | Rate |
-| --- | ---: | ---: | ---: |
-| gate+up (`muse_verify_swiglu`) | 11.57 ms | 7,775 MB | 672 GB/s |
-| ffn_down | 5.85 ms | 3,888 MB | 664 GB/s |
-| Q/K/V/gate, overlapping | 3.02 ms | 1,694 MB | 561 GB/s |
-| attn_output | 1.51 ms | 797 MB | 528 GB/s |
-| output head | 1.08 ms | 757 MB | 701 GB/s |
-| attention (sliding and full) | 1.09 ms | 102 MB | 94 GB/s |
-| norm units | 0.89 ms | | |
-| op 34 (SwiGLU output quantization) | 0.67 ms | | |
-| op 13 (attention merge) | 0.48 ms | | |
-| rotary and cache writes | 0.34 ms | | |
-| other small ops | 0.57 ms | | |
+| Step | Time | Floor | Limit |
+| --- | ---: | ---: | --- |
+| gate+up (`muse_verify_rows_swiglu8`, 150 MB) | 205 us | 184 us | arithmetic not hidden behind the loads |
+| ffn_down (75 MB) | 99 us | 92 us | same |
+| Q, K, V and gate, overlapping (32.6 MB) | 47 us | 40 us | ramp and tail |
+| attn_output (15 MB) | 24 us | 19 us | ramp and tail |
+| attention (sliding window) | 21 us | about 3 us | latency (88 workgroups) |
+| op 34 (SwiGLU output quantization) | 10.9 us | | latency after a cache-evicting stream |
+| norm units (3 per layer) | 10.8 + 3.4 + 6.3 us | | same |
+| op 13 (attention merge) | 8.1 us | | latency |
+| rotary and cache writes | 6.4 us | | latency |
 
-The drafter's run is 4.1 ms of projections (2.47 GB, about 600 GB/s) and 0.8 ms of small ops and attention.
+Floors are what the projection kernel's loads alone take (813 GB/s on the FFN shapes; `diagnostics/bench-muse-matrix` with the arithmetic removed). The output head reads its 757 MB at 796 GB/s.
 
-- `fd05074` projects verification windows and the drafter's block with `muse_verify_int8`, which reads each weight once for up to 16 rows (`tile_prompt` reread every token's activations for each row and, at 16 rows, the weights twice). `diagnostics/bench-muse-matrix` times it with `LAYERS=16`; a single tensor stays in the 96 MB Infinity Cache.
-- `53260e2` and `5ca19b3`: attention queries load at once, and short batches build them in registers (verification attention 1.73 to 1.09 ms per round).
+- `a101f21`, `006fe35`: `muse_verify_rows` reads compact tiles as decode's `tile_matvec` does (lane l takes block l of each chunk, whole lines per load) and computes blocks as `quant_dot` does, with two rows per wave sharing each activation block, the workgroup's activations staged in shared memory, and each chunk's weight words loading during the previous chunk's arithmetic. The block factors round with one binary16 multiply (RoundingModeRTE). Its dot products run on the vector units, which bind at 16 rows, so the drafter keeps `muse_verify_int8` (its matrix products).
+- `587a3a3`: the query, key, value and gate projections of one input run without barriers between them (66 to 47 us per layer).
+- `fd05074` projects verification windows and the drafter's block with `muse_verify_int8`, which reads each weight once for up to 16 rows. `diagnostics/bench-muse-matrix` times it with `LAYERS=16`; a single tensor stays in the 96 MB Infinity Cache.
+- `53260e2` and `5ca19b3`: attention queries load at once, and short batches build them in registers.
 - `76eeb83` runs the fused norm units in verification rows, with bit-identical results.
 - `fa40a9f` injects the prompt tail's features without forecasting (1.4 drafter runs per round to one).
-- `697e744`, `87f3d9e`: the SwiGLU output's quantization takes each token's maximum from atomic maxima (op 34) instead of reducing 2,496 statistics blocks (17.5 to 12.7 us per layer).
-- `d492488`, `a9a4b33`: the drafter's BF16 tensors on FP16 matrix instructions (1.83 to 0.39 ms per run), its RMS norm, and its output head on `muse_verify_int8`.
-- `13f680e` keeps an unjoined op's operands live until the next barrier, which lets the V cache write and the query rotation run beside the key rotation.
+- `697e744`, `87f3d9e`: the SwiGLU output's quantization takes each token's maximum from atomic maxima (op 34).
+- `d492488`, `a9a4b33`: the drafter's BF16 tensors on FP16 matrix instructions, its RMS norm, and its output head on `muse_verify_int8`.
+- `13f680e` keeps an unjoined op's operands live until the next barrier.
 
-Limits. The projection kernel reads the FFN shapes at 664-680 GB/s; a variant that only loads runs `ffn_down` as fast as the full kernel (116 us, against 104 us for decode's `tile_matvec`), so its access pattern limits it there, while on the 4,096- and 6,656-wide shapes the loads alone take 26 us against 40 us, so per-workgroup costs do. Seven other designs (operands through shared memory, prefetching, a per-wave pipeline, cooperative whole-line tiles, K splits of 1 to 8) were no better. The small ops move almost no data and are bound by dispatch latency (5-13 us each); an attention kernel that merged its own splits in its last workgroup was slower (31.3 against 26.8 ms of verification).
+Limits. The small ops move almost no data. An empty op 34 still takes 9.6 us after the SwiGLU projection, which streams more than the Infinity Cache holds and evicts the next ops' code and parameters: with non-temporal weight loads it takes 6.9 us (the norm after ffn_down 10.8 to 6.4 us), but the projections slow down more (ffn_down 99 to 125 us). An attention kernel that merged its own splits in its last workgroup was slower (31.3 against 26.8 ms of verification).
 
 ## Muse Glimmer 1.5 prefill on the RX 7900 XTX
 
