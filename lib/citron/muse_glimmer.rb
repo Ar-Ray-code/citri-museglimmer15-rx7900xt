@@ -70,7 +70,7 @@ module Citron
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -117,7 +117,7 @@ module Citron
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
+    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -145,6 +145,11 @@ module Citron
     def schedule_projection(kernel, groups, args)
       first, second = @variants.key(kernel)
       rows = args[9]
+      q4 = TILES.fetch('Q4_K').first
+      if @batch.between?(2, 16) && first == q4 && [0, q4].include?(second) && (args[3] % 256).zero? &&
+         (rows % 32).zero? && args[7].zero? && ENV['CITRON_MUSE_VERIFY_TILE'] != '1'
+        return schedule_verify_projection(first, second, args)
+      end
       if @batch < 8
         # Verification widths under eight read each weight once for all rows.
         params = args.dup
@@ -192,6 +197,29 @@ module Citron
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
     end
 
+    # Verification widths and the drafter's block: muse_verify_int8 reads
+    # each weight once for up to 16 token rows. Gate and up run as one
+    # SwiGLU dispatch that also writes the statistics of the op 26 after it.
+    def schedule_verify_projection(first, second, args)
+      rows = args[9]
+      params = args.dup
+      params[12] = @batch
+      if second.zero?
+        @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, 0]), params.pack('L16'), rows/16, 1]
+        return
+      end
+      sequence = prompt_operations
+      at = sequence.index { |op| op[2].equal?(args) }
+      stats_op = at && sequence[at+1..].find { |k, _, a| k.is_a?(Integer) && k.zero? && a[1] == args[2] }
+      stats_op = nil unless stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
+      raise 'expected the quantization statistics of the SwiGLU output' unless stats_op
+      # Its statistics come in blocks of eight rows.
+      stats = @verify_stats.fetch(rows)
+      params[10], params[11] = stats, @strides.fetch(stats)
+      @prompt_dispatches << [prompt_kernel('muse_verify_swiglu', [first, 0]), params.pack('L16'), rows/8, 1]
+      @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats, rows/8]
+    end
+
     def prompt_op(kernel, groups, args, first, count)
       # Op 33 reduces a token's statistics in every workgroup, which is
       # cheap for one token; prompt batches run op 30 once per token, then
@@ -207,8 +235,10 @@ module Citron
         return
       end
       if kernel.zero? && args[0] == 30 && @redirected_stats&.first == args[1]
+        _, stats, blocks = @redirected_stats
         args = args.dup
-        args[1] = @redirected_stats.last
+        args[1] = stats
+        args[3] = blocks if blocks
         @redirected_stats = nil
       end
       super
@@ -235,6 +265,7 @@ module Citron
     def prepare_prompt_workspace
       @gate_up_rows = {}
       @swiglu_stats = {}
+      @verify_stats = {}
       @prompt_partials = {}
       @dispatches.each do |kernel, _, args|
         next unless kernel.is_a?(Integer)
@@ -252,6 +283,7 @@ module Citron
           rows = args[9]
           @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
           @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
+          @verify_stats[rows] ||= reserve(rows/4*@batch).tap { |b| @strides[b] = rows/4 }
         end
       end
     end
