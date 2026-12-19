@@ -220,11 +220,25 @@ void main() {
             }
         }
         // Element i of tile t is key 16t+2i+half_row of this lane's token.
+        // Every row sees all of a chunk that ends at or before the first
+        // row's position and, in a ring, starts within the last row's window.
         float local=-1.0/0.0;
-        [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
-            float x=visible(chunk+16*t+2*i+half_row,token_pos) ? s[t][i]*scale : -1.0/0.0;
-            s[t][i]=x;
-            local=max(local,x);
+        bool whole=chunk+KEYS-1<=last_slot && p.noncausal==0;
+        if(whole) {
+            uint lo=position_of(chunk), hi=position_of(chunk+KEYS-1);
+            whole=hi>=lo && hi<=bottom && (p.ring==0 || top-lo<p.window);
+        }
+        if(whole) {
+            [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
+                s[t][i]*=scale;
+                local=max(local,s[t][i]);
+            }
+        } else {
+            [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
+                float x=visible(chunk+16*t+2*i+half_row,token_pos) ? s[t][i]*scale : -1.0/0.0;
+                s[t][i]=x;
+                local=max(local,x);
+            }
         }
         float next=max(mx,max(local,subgroupShuffleXor(local,16)));
         float factor=mx==-1.0/0.0 ? 0.0 : exp(mx-next);
