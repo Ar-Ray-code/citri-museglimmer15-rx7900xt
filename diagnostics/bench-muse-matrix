@@ -20,6 +20,9 @@ cols, rows = tensor.dims
 verify = ENV['VERIFY'] == '1'
 # SWIGLU=1 (with VERIFY=1): the tensor is ffn_gate, paired with ffn_up.
 swiglu = ENV['SWIGLU'] == '1'
+# GRID_ROWS=N (with VERIFY=1): N rows per workgroup (muse_verify_rows; a
+# SWIGLU pair also sets the second format).
+grid_rows = ENV['GRID_ROWS'] && Integer(ENV['GRID_ROWS'])
 tile = ENV['TILE'] == '1'
 batch = verify || tile ? Integer(ENV.fetch('TOKENS', 16)) : 512
 layers = Integer(ENV.fetch('LAYERS', 1))
@@ -50,7 +53,7 @@ vk.open(words*4, shader) do |ctx, arena|
   vk.check(vk.upload(ctx))
   code = File.binread(shader)
   format = 32 + Citron::GGUF::TYPES.index(tensor.type)
-  vk.check(vk.add_wave32_variant(ctx, code, code.bytesize, 2, [format, 0].pack('L2')))
+  vk.check(vk.add_wave32_variant(ctx, code, code.bytesize, 2, [format, grid_rows && swiglu ? format : 0].pack('L2')))
   REPEATS = Integer(ENV.fetch('REPEATS', 20))
   REPEATS.times do |i|
     weights = layout[:weights]+(i%layers)*stride
@@ -61,13 +64,14 @@ vk.open(words*4, shader) do |ctx, arena|
       if swiglu
         up = layout[:weights]+(layers+i%layers)*stride
         params = [0, layout[:qx], layout[:out], cols, weights, up, 0, 0, layout[:tables], rows, layout[:stats], rows/4, batch].fill(0, 13...16).pack('L16')
-        vk.record_grid(ctx, 1, params, rows/8, 1, 1)
+        vk.record_grid(ctx, 1, params, grid_rows ? rows/grid_rows : rows/8, 1, 1)
       else
         params = [0, layout[:qx], layout[:out], cols, weights, 0, 0, 0, layout[:tables], rows, 0, 0, batch].fill(0, 13...16).pack('L16')
-        verify ? vk.record_grid(ctx, 1, params, rows/16, 1, 1) : vk.record_grid(ctx, 1, params, rows/128, batch/128, 1)
+        verify ? vk.record_grid(ctx, 1, params, grid_rows ? rows/grid_rows : rows/16, 1, 1) : vk.record_grid(ctx, 1, params, rows/128, batch/128, 1)
       end
     end
   end
+  vk.output(ctx, layout[:out]*4, batch*rows*4) if ENV['DUMP']
   vk.check(vk.finish(ctx))
   times = 26.times.map do
     t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -75,6 +79,8 @@ vk.open(words*4, shader) do |ctx, arena|
     (Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)/REPEATS
   end.drop(5).sort
   median = times[times.size/2]
+  # DUMP=PATH writes the output rows (float32, token-major) of the last run.
+  File.binwrite(ENV['DUMP'], arena[layout[:out]*4, batch*rows*4]) if ENV['DUMP']
   puts '%s %s %dx%d: %.3f ms (quartiles %.3f, %.3f), %.1f T int8 ops/s' %
     [File.basename(shader, '.spv'), tensor.name, cols, rows, median*1000, times[times.size/4]*1000, times[3*times.size/4]*1000, (swiglu ? 4.0 : 2.0)*cols*rows*batch/median/1e12]
 end

@@ -165,6 +165,30 @@ build/muse_verify_int8.spv: shaders/muse_verify_int8.comp shaders/private_words.
 build/muse_verify_swiglu.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
 
+all: build/muse_verify_rows2.spv build/muse_verify_rows_swiglu2.spv
+
+build/muse_verify_rows2.spv: shaders/muse_verify_rows.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DTOKENS=2 -O $< -o $@
+
+build/muse_verify_rows_swiglu2.spv: shaders/muse_verify_rows.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=2 -O $< -o $@
+
+all: build/muse_verify_rows4.spv build/muse_verify_rows_swiglu4.spv
+
+build/muse_verify_rows4.spv: shaders/muse_verify_rows.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DTOKENS=4 -O $< -o $@
+
+build/muse_verify_rows_swiglu4.spv: shaders/muse_verify_rows.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=4 -O $< -o $@
+
+all: build/muse_verify_rows8.spv build/muse_verify_rows_swiglu8.spv
+
+build/muse_verify_rows8.spv: shaders/muse_verify_rows.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DTOKENS=8 -O $< -o $@
+
+build/muse_verify_rows_swiglu8.spv: shaders/muse_verify_rows.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=8 -O $< -o $@
+
 build/muse_norm_scalar.spv: shaders/muse_norm_scalar.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 

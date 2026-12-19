@@ -119,7 +119,7 @@ module Citron
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short].freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -214,8 +214,19 @@ module Citron
       rows = args[9]
       params = args.dup
       params[12] = @batch
+      # Verification widths: muse_verify_rows walks eight rows per workgroup
+      # with decode's access pattern and arithmetic, for the smallest of its
+      # token counts that covers the batch. Its integer dot products run on
+      # the vector units, which bind at 16 rows (the drafter's block), where
+      # muse_verify_int8's matrix products are faster. CITRON_MUSE_VERIFY_ROWS=0
+      # selects muse_verify_int8 throughout.
+      rows_kernel = @batch <= 8 && ENV['CITRON_MUSE_VERIFY_ROWS'] != '0' && "muse_verify_rows#{'_swiglu' unless second.zero?}#{[2, 4, 8].find { |t| t >= @batch }}"
       if second.zero?
         params[10] = @peak_of.fetch(args[1], 0)
+        if rows_kernel
+          @prompt_dispatches << [prompt_kernel(rows_kernel, [first, 0]), params.pack('L16'), rows/8, 1]
+          return
+        end
         @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, 0]), params.pack('L16'), rows/16, 1]
         return
       end
@@ -230,7 +241,7 @@ module Citron
       # clears it for the next layer.
       peaks = @verify_peaks.fetch(rows)
       params[10] = peaks
-      @prompt_dispatches << [prompt_kernel('muse_verify_swiglu', [first, 0]), params.pack('L16'), rows/8, 1]
+      @prompt_dispatches << [prompt_kernel(rows_kernel || 'muse_verify_swiglu', [first, 0]), params.pack('L16'), rows/8, 1]
       @fused_stats[stats_op[2].object_id] = [stats_op[2][6], peaks, :peak]
     end
 
