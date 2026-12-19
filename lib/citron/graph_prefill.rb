@@ -138,12 +138,17 @@ module Citron
       @prompt_dispatches << [kernel, args.pack('L16'), groups, @batch / tile]
     end
 
+    # The operands of an op that advance by one token row's stride.
+    def prompt_fields(kernel, args)
+      case kernel
+      when 0 then token_fields(args.first)
+      when 1 then [0,3,4,9]
+      when 2 then [0,1,2,4,5,6,7]
+      end
+    end
+
     def prompt_op(kernel, groups, args, first, count)
-      fields = case kernel
-               when 0 then token_fields(args.first)
-               when 1 then [0,3,4,9]
-               when 2 then [0,1,2,4,5,6,7]
-               end
+      fields = prompt_fields(kernel, args)
       start = (@prompt_base + @prompt_params.bytesize / 4) / 16
       if @shared_scratch && count >= 64
         base = args.dup

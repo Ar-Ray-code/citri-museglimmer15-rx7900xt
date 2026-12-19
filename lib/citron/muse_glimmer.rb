@@ -14,17 +14,23 @@ module Citron
     # the positions an earlier row still sees.
     RING_SLACK = 512
 
-    def self.groups(model, capacity, greedy: true)
+    # Prompt attention tiles cover this many positions.
+    PROMPT_TILE = 2048
+    PROMPT_PARTIAL_BYTES = 64 * 1024**2
+
+    # Layer groups run prompt batches of `batch` tokens; the head runs one.
+    def self.groups(model, capacity, greedy: true, batch: 1)
       count = model.metadata.fetch('muse-glimmer.block_count')
       graphs = (0...count).step(LAYERS_PER_GROUP).map do |first|
-        new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity)
+        new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch)
       end
       graphs << new(model, [], capacity, logits: true, greedy: greedy)
     end
 
-    def initialize(model, layers, *args, **kwargs)
+    def initialize(model, layers, *args, batch: 1, **kwargs)
+      raise ArgumentError, "prompt batches must be at most #{RING_SLACK} tokens" if batch > RING_SLACK
       @last_layer = layers.to_a.last
-      super
+      super(model, layers, *args, batch: batch, **kwargs)
       mark_independent_projections
     end
 
@@ -48,7 +54,111 @@ module Citron
     def attention_shader = 'muse_attention'
     def prepare_shader = 'prepare_muse'
     def tile_formats = TILES
-    def variant_loader(shader) = shader == 'tile_matvec' ? :add_wave32_variant : super
+    def variant_loader(shader) = %w[tile_matvec qwen4_backbone_wmma muse_prompt_attention].include?(shader) ? :add_wave32_variant : super
+
+    PROMPT_SHADERS = %w[decode_muse_prompt muse_attention_prompt prepare_muse_prompt].freeze
+    def prompt_shader(kernel) = PROMPT_SHADERS.fetch(kernel)
+
+    # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
+    def token_fields(op) = op == 10 ? [1,2,3,4] : super
+
+    # Attention advances q, the partials and the position. A prepare that adds
+    # a normalized branch also advances the branch's RMS factor.
+    def prompt_fields(kernel, args)
+      return [0,3,4] if kernel == 1
+      return super + [8] if kernel == 2 && !args[8].zero?
+      super
+    end
+
+    # Compact Q4_K projections of 128-token panels use matrix cores. Gate and
+    # up run as two products whose rows are then combined.
+    def schedule_projection(kernel, groups, args)
+      first, second = @variants.key(kernel)
+      rows = args[9]
+      unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? &&
+             first == TILES.fetch('Q4_K').first && [0, first].include?(second)
+        return super
+      end
+      matrix = prompt_kernel('qwen4_backbone_wmma', [first, 0])
+      if second.zero?
+        @prompt_dispatches << [matrix, args.pack('L16'), rows/128, @batch/128]
+        return
+      end
+      gate, up = @gate_up_rows.fetch(rows)
+      [[gate, args[4]], [up, args[5]]].each do |out, weight|
+        params = args.dup
+        params[2], params[4], params[5] = out, weight, 0
+        @prompt_dispatches << [matrix, params.pack('L16'), rows/128, @batch/128]
+      end
+      prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
+    end
+
+    # Matrix prompt attention covers a sliding-window ring in one split and
+    # a full cache in splits of FULL_SPLIT slots.
+    FULL_SPLIT = 8192
+    def matrix_prompt_attention? = (@batch % 16).zero?
+    def prompt_split(args)
+      return args[10] unless args[10].zero?
+      matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
+    end
+    def prompt_tiles(args) = ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
+    def prompt_partial_stride(args) = args[6] * args[7] * prompt_tiles(args) * (args[5] + 2)
+
+    # The prompt parameters follow the arena's last reservation, so reserve
+    # the prompt-only buffers before scheduling.
+    def prepare_prompt_workspace
+      @gate_up_rows = {}
+      @prompt_partials = {}
+      @dispatches.each do |kernel, _, args|
+        if kernel == 1
+          stride = prompt_partial_stride(args)
+          @prompt_partials[stride] ||= begin
+            slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, @batch)
+            slots = [slots / 16 * 16, 16].max if matrix_prompt_attention?
+            buffer = reserve(stride * slots)
+            @strides[buffer] = stride
+            @partial_slots[buffer] = slots
+            buffer
+          end
+        elsif kernel >= KERNELS.size && !args[5].zero?
+          rows = args[9]
+          @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
+        end
+      end
+    end
+
+    # Each prompt token reads its own cache prefix in tiles of PROMPT_TILE
+    # positions, for as many tokens at a time as the partials allow.
+    def schedule_prompt_attention(groups, args, heads, merge)
+      tiles = prompt_tiles(args)
+      partial = @prompt_partials.fetch(prompt_partial_stride(args))
+      slots = @partial_slots.fetch(partial)
+      if matrix_prompt_attention?
+        q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
+        heads_total = kvheads * repeat
+        split = prompt_split(args)
+        kernel = prompt_kernel('muse_prompt_attention', [0, 0])
+        collect = merge.dup
+        collect[1], collect[6], collect[7] = partial, tiles, split
+        (0...@batch).step(slots) do |first|
+          count = [slots, @batch-first].min
+          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch]
+          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, heads_total/8], count/16]
+          prompt_op(0, heads, collect, first, count)
+        end
+        return
+      end
+      chunks = (prompt_split(args) + 31) / 32
+      tiled = args.dup
+      tiled[3], tiled[8], tiled[9] = partial, tiles, chunks
+      collect = merge.dup
+      collect[1], collect[6], collect[7] = partial, tiles, 32*chunks
+      (0...@batch).step(slots) do |first|
+        count = [slots, @batch-first].min
+        prompt_op(1, [tiles, groups.last], tiled, first, count)
+        prompt_op(0, heads, collect, first, count)
+      end
+    end
 
     def weight_row_bytes(t, expand)
       raise "unsupported weight format #{t.type} in #{t.name}" if expand

@@ -1,0 +1,152 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// Prompt attention with matrix cores. Each wave32 takes one query head and
+// sixteen prompt tokens, and the eight waves of a workgroup share each
+// chunk of 32 keys and values staged as FP16. A first pass over the keys
+// finds each row's maximum score, so the second pass accumulates the
+// weighted values without rescaling. A workgroup covers one split of the
+// cache and writes, per token, head and split, the partials that decode
+// attention writes: the weighted values, the maximum and the factor sum.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) buffer FloatArena { float values[]; };
+// q: rotated queries of the batch's first token; pos: its position word;
+// partial: the partials of token `first`; split: cache slots per split;
+// ring: slots in a sliding-window cache, or 0; window: positions a query
+// sees in such a cache; batch: tokens whose keys are in the cache.
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch; } p;
+#define DIM 128
+#define KEYS 32
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+shared float16_t keys[KEYS*DIM], vals[KEYS*DIM];
+shared float scores[8*16*KEYS];
+shared float16_t probs[8*16*KEYS];
+
+float cached(uint base,uint at) {
+    uint block=base+(at/32)*9;
+    return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
+}
+
+uint last, last_slot;
+bool visible(uint slot,uint pos) {
+    if(slot>last_slot) return false;
+    uint at=p.ring==0 ? slot : last-(last-slot)%p.ring;
+    return at<=pos && (p.ring==0 || pos-at<p.window);
+}
+
+void stage(uint slot0,uint kvhead,bool with_values) {
+    for(uint i=gl_LocalInvocationIndex;i<KEYS*DIM;i+=256) {
+        uint slot=slot0+i/DIM;
+        uint at=(slot*p.kvheads+kvhead)*DIM+i%DIM;
+        bool live=slot<=last_slot;
+        keys[i]=float16_t(live ? cached(p.k,at) : 0.0);
+        if(with_values) vals[i]=float16_t(live ? cached(p.v,at) : 0.0);
+    }
+}
+
+void main() {
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
+    uint split=gl_WorkGroupID.x, token0=p.first+gl_WorkGroupID.y*16;
+    uint head=gl_WorkGroupID.z*8+wave, kvhead=(gl_WorkGroupID.z*8)/(p.heads/p.kvheads);
+    // The batch writes its keys before attention, so the highest written
+    // position is the batch's last.
+    last=w[p.pos+p.batch-1];
+    last_slot=p.ring==0 ? last : min(last,p.ring-1);
+    uint top=0;
+    for(uint r=0;r<16;r++) top=max(top,w[p.pos+token0+r]);
+    uint begin=split*p.split, end=min(begin+p.split,last_slot+1);
+    if(p.ring==0) end=min(end,top+1);
+    if(begin>=end) return;
+
+    // Stage the queries as FP16 through the K/V buffers, four waves at a time.
+    MAT(float16_t,gl_MatrixUseA) query[8];
+    for(uint round=0;round<2;round++) {
+        if(wave/4==round) {
+            uint base=p.q+(token0*p.heads+head)*DIM, dst=(wave%4)*16*DIM;
+            for(uint i=lane;i<16*DIM;i+=32) {
+                float x=uintBitsToFloat(w[base+(i/DIM)*p.heads*DIM+i%DIM]);
+                if(dst+i<KEYS*DIM) keys[dst+i]=float16_t(x); else vals[dst+i-KEYS*DIM]=float16_t(x);
+            }
+        }
+        barrier();
+        if(wave/4==round) {
+            uint dst=(wave%4)*16*DIM;
+            [[unroll]] for(uint d=0;d<8;d++) {
+                if(dst<KEYS*DIM) coopMatLoad(query[d],keys,dst+16*d,DIM,gl_CooperativeMatrixLayoutRowMajor);
+                else coopMatLoad(query[d],vals,dst-KEYS*DIM+16*d,DIM,gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        barrier();
+    }
+
+    // This lane handles row lane/2 and keys (lane%2)*16 + 0..15 of each chunk.
+    uint row=lane/2, half_keys=(lane%2)*16;
+    uint row_pos=w[p.pos+token0+row];
+    uint mine=wave*16*KEYS;
+    float scale=inversesqrt(float(DIM));
+    float mx=-1.0/0.0;
+    for(uint pass=0;pass<2;pass++) {
+        float sum=0;
+        MAT(float,gl_MatrixUseAccumulator) acc[8];
+        [[unroll]] for(uint d=0;d<8;d++) acc[d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+        for(uint chunk=begin;chunk<end;chunk+=KEYS) {
+            barrier();
+            stage(chunk,kvhead,pass==1);
+            barrier();
+            [[unroll]] for(uint t=0;t<2;t++) {
+                MAT(float,gl_MatrixUseAccumulator) s=MAT(float,gl_MatrixUseAccumulator)(0.0);
+                [[unroll]] for(uint d=0;d<8;d++) {
+                    MAT(float16_t,gl_MatrixUseB) b;
+                    coopMatLoad(b,keys,16*t*DIM+16*d,DIM,gl_CooperativeMatrixLayoutColumnMajor);
+                    s=coopMatMulAdd(query[d],b,s);
+                }
+                coopMatStore(s,scores,mine+16*t,KEYS,gl_CooperativeMatrixLayoutRowMajor);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for(uint j=0;j<16;j++) {
+                uint key=half_keys+j;
+                bool seen=visible(chunk+key,row_pos);
+                float score=scores[mine+row*KEYS+key]*scale;
+                if(pass==0) {
+                    if(seen) mx=max(mx,score);
+                } else {
+                    float f=seen && mx!=-1.0/0.0 ? exp(score-mx) : 0.0;
+                    sum+=f;
+                    probs[mine+row*KEYS+key]=float16_t(f);
+                }
+            }
+            if(pass==1) {
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                [[unroll]] for(uint c=0;c<2;c++) {
+                    MAT(float16_t,gl_MatrixUseA) a;
+                    coopMatLoad(a,probs,mine+16*c,KEYS,gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for(uint d=0;d<8;d++) {
+                        MAT(float16_t,gl_MatrixUseB) b;
+                        coopMatLoad(b,vals,16*c*DIM+16*d,DIM,gl_CooperativeMatrixLayoutRowMajor);
+                        acc[d]=coopMatMulAdd(a,b,acc[d]);
+                    }
+                }
+            }
+        }
+        if(pass==0) {
+            mx=max(mx,subgroupShuffleXor(mx,1));
+            continue;
+        }
+        sum+=subgroupShuffleXor(sum,1);
+        uint stride=p.heads*p.splits*(DIM+2);
+        uint dst=p.partial+(token0-p.first)*stride+(head*p.splits+split)*(DIM+2);
+        [[unroll]] for(uint d=0;d<8;d++)
+            coopMatStore(acc[d],values,dst+16*d,stride,gl_CooperativeMatrixLayoutRowMajor);
+        if(lane%2==0) {
+            values[dst+row*stride+DIM]=mx;
+            values[dst+row*stride+DIM+1]=sum;
+        }
+    }
+}
