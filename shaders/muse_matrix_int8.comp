@@ -79,48 +79,48 @@ vec2 half_round(vec2 values) {
 // block has four metadata words after the codes. All eight sub-blocks share
 // one scale and minimum. A Q8 block is ten words: the token's scale, eight
 // code words and the codes' sum.
-struct Staged { uvec4 weights[2]; uvec3 meta[2]; uvec4 x[2][2]; };
+struct Staged { uvec4 weights[2]; uvec3 meta[2]; uvec4 x[2][2]; int total; };
 
-void fetch(uint row0,uint token0,uint blocks,uint s,out Staged d) {
-    uint tid=gl_LocalInvocationIndex;
+// Each thread stages two weight blocks and two activation blocks per stage;
+// their addresses advance by four blocks a stage. weight_block: the first
+// stage's block index in the weights (block_base its tensor); x_at: its
+// first activation code word; total_at: the code sum word of the first block
+// of token t%TOKENS. Every thread loads the metadata and the sums, without
+// branches, so that the compiler need not wait for the loads before the
+// stage's matrix products.
+uint block_base[2], weight_block[2], x_at[2], total_at;
+
+void fetch(uint s,out Staged d) {
     [[unroll]] for(uint r=0;r<2;r++) {
-        uint i=tid+THREADS*r, row=i/4, part=i%4, base;
-        uint idx=weight_row(row0,row,base)*blocks+s*4+part;
-        uint tile=base+(idx/32)*144, lane=idx%32;
+        uint idx=weight_block[r]+4*s;
+        uint tile=block_base[r]+(idx>>5)*144, lane=idx&31u;
         d.weights[r]=uvec4(private_words[tile+lane],private_words[tile+32+lane],private_words[tile+64+lane],private_words[tile+96+lane]);
-        // Threads of part 0 carry the super-block's metadata.
-        uint meta=tile+128+4*(lane/8);
-        if(part==0) d.meta[r]=uvec3(private_words[meta],private_words[meta+1],private_words[meta+2]);
-    }
-    [[unroll]] for(uint r=0;r<2;r++) {
-        uint i=tid+THREADS*r, token=i/4, part=i%4;
-        uint at=p.qx+((token0+token)*blocks+s*4+part)*10+1;
+        uint meta=tile+128+4*(lane>>3);
+        d.meta[r]=uvec3(private_words[meta],private_words[meta+1],private_words[meta+2]);
+        uint at=x_at[r]+40*s;
         d.x[r][0]=uvec4(w[at],w[at+1],w[at+2],w[at+3]);
         d.x[r][1]=uvec4(w[at+4],w[at+5],w[at+6],w[at+7]);
     }
+    // A group's eight code sums, fetched with its first stage.
+    uint at=total_at+40*s;
+    d.total=0;
+    [[unroll]] for(uint b=0;b<8;b++) d.total+=int(w[at+10*b]);
 }
 
-void store(uint token0,uint blocks,uint s,Staged d) {
-    uint tid=gl_LocalInvocationIndex;
-    bool first=s%2==0;
-    if(first && tid<TOKENS) {
-        int total=0;
-        uint at=p.qx+((token0+tid)*blocks+s*4)*10+9;
-        [[unroll]] for(uint b=0;b<8;b++) total+=int(w[at+10*b]);
-        totals[tid]=total;
-    }
+// Thread t writes rows (and tokens) t/4 and 64+t/4, part t%4.
+void store(uint s,Staged d) {
+    uint tid=gl_LocalInvocationIndex, part=tid&3u;
+    bool first=(s&1u)==0;
+    if(first && tid<TOKENS) totals[tid]=d.total;
     [[unroll]] for(uint r=0;r<2;r++) {
-        uint i=tid+THREADS*r, row=i/4, part=i%4;
+        uint row=(tid>>2)+64*r, at=row*STRIDE+2*part;
         uvec4 low=d.weights[r]&0x0f0f0f0fu, high=(d.weights[r]>>4)&0x0f0f0f0fu;
-        codes[row*STRIDE+2*part]=uvec4(low.x,high.x,low.y,high.y);
-        codes[row*STRIDE+2*part+1]=uvec4(low.z,high.z,low.w,high.w);
+        codes[at]=uvec4(low.x,high.x,low.y,high.y);
+        codes[at+1]=uvec4(low.z,high.z,low.w,high.w);
         if(first && part==0)
             factors[row]=half_round(unpackHalf2x16(d.meta[r].x)*vec2(d.meta[r].y&63u,-int(d.meta[r].z&63u)));
-    }
-    [[unroll]] for(uint r=0;r<2;r++) {
-        uint i=tid+THREADS*r, token=i/4, part=i%4;
-        activations[token*STRIDE+2*part]=d.x[r][0];
-        activations[token*STRIDE+2*part+1]=d.x[r][1];
+        activations[at]=d.x[r][0];
+        activations[at+1]=d.x[r][1];
     }
 }
 
@@ -146,29 +146,43 @@ void main() {
 
     MAT(float,gl_MatrixUseAccumulator) acc[2][4];
     [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<4;c++) acc[r][c]=MAT(float,gl_MatrixUseAccumulator)(0.0);
-    MAT(int32_t,gl_MatrixUseAccumulator) sums[2][4];
     // Each stage's global words load into registers while the previous
-    // stage computes.
-    Staged next;
-    fetch(row0,token0,blocks,0,next);
-    for(uint s=0;s<stages;s++) {
-        barrier();
-        store(token0,blocks,s,next);
-        barrier();
-        if(s+1<stages) fetch(row0,token0,blocks,s+1,next);
-        if(s%2==0) [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<4;c++) sums[r][c]=MAT(int32_t,gl_MatrixUseAccumulator)(0);
-        [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
-            MAT(int8_t,gl_MatrixUseB) xb[4];
-            [[unroll]] for(uint c=0;c<4;c++)
-                coopMatLoad(xb[c],activations,(wave_token+16*c)*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
-            [[unroll]] for(uint r=0;r<2;r++) {
-                MAT(int8_t,gl_MatrixUseA) wa;
-                coopMatLoad(wa,codes,(wave_row+16*r)*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
-                [[unroll]] for(uint c=0;c<4;c++) sums[r][c]=coopMatMulAdd(wa,xb[c],sums[r][c]);
+    // stage computes. A group of 256 columns is two stages; its sums start
+    // at zero and fold into FP32 after the second.
+    {
+        uint part=tid&3u;
+        [[unroll]] for(uint r=0;r<2;r++) {
+            uint row=(tid>>2)+64*r, base;
+            weight_block[r]=weight_row(row0,row,base)*blocks+part;
+            block_base[r]=base;
+            x_at[r]=p.qx+((token0+row)*blocks+part)*10+1;
+        }
+        total_at=p.qx+(token0+tid%TOKENS)*blocks*10+9;
+    }
+    // Stages alternate between two register buffers.
+    Staged even, odd;
+    fetch(0,even);
+    for(uint g=0;g<stages/2;g++) {
+        MAT(int32_t,gl_MatrixUseAccumulator) sums[2][4];
+        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<4;c++) sums[r][c]=MAT(int32_t,gl_MatrixUseAccumulator)(0);
+        [[unroll]] for(uint h=0;h<2;h++) {
+            uint s=2*g+h;
+            barrier();
+            if(h==0) store(s,even); else store(s,odd);
+            barrier();
+            if(s+1<stages) { if(h==0) fetch(s+1,odd); else fetch(s+1,even); }
+            [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
+                MAT(int8_t,gl_MatrixUseB) xb[4];
+                [[unroll]] for(uint c=0;c<4;c++)
+                    coopMatLoad(xb[c],activations,(wave_token+16*c)*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for(uint r=0;r<2;r++) {
+                    MAT(int8_t,gl_MatrixUseA) wa;
+                    coopMatLoad(wa,codes,(wave_row+16*r)*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for(uint c=0;c<4;c++) sums[r][c]=coopMatMulAdd(wa,xb[c],sums[r][c]);
+                }
             }
         }
-        // Fold each group of 256 columns after its second stage.
-        if(s%2==1) [[unroll]] for(uint c=0;c<4;c++) {
+        [[unroll]] for(uint c=0;c<4;c++) {
             float total=float(totals[wave_token+16*c+lane%16]);
             [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) {
                 vec2 f=factors[wave_row+16*r+2*i+lane/16];
