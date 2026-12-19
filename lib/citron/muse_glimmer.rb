@@ -136,10 +136,15 @@ module Citron
     end
 
     # Matrix prompt attention covers a sliding-window ring in one split and
-    # a full cache in splits of FULL_SPLIT slots.
+    # a full cache in splits of FULL_SPLIT slots. Batches shorter than 16
+    # (verification) pad to 16 rows and split the cache about 16 ways, so
+    # that enough workgroups share the work.
     FULL_SPLIT = 8192
-    def matrix_prompt_attention? = (@batch % 16).zero?
+    SHORT_SPLITS = 16
+    def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
     def prompt_split(args)
+      positions = args[10].zero? ? @capacity : args[10]
+      return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch < 16
       return args[10] unless args[10].zero?
       matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
     end
@@ -185,7 +190,7 @@ module Citron
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
           params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch]
-          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, heads_total/8], count/16]
+          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, heads_total/8], (count+15)/16]
           prompt_op(0, heads, collect, first, count)
         end
         return

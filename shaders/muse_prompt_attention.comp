@@ -18,7 +18,8 @@ layout(binding=0,std430) buffer FloatArena { float values[]; };
 // q: rotated queries of the batch's first token; pos: its position word;
 // partial: the partials of token `first`; split: cache slots per split;
 // ring: slots in a sliding-window cache, or 0; window: positions a query
-// sees in such a cache; batch: tokens whose keys are in the cache.
+// sees in such a cache; batch: tokens whose keys are in the cache. Rows past
+// the batch repeat its last token, and their partials go unused.
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch; } p;
 #define DIM 128
 #define KEYS 32
@@ -59,7 +60,7 @@ void main() {
     last=w[p.pos+p.batch-1];
     last_slot=p.ring==0 ? last : min(last,p.ring-1);
     uint top=0,bottom=0xffffffffu;
-    for(uint r=0;r<16;r++) { uint at=w[p.pos+token0+r]; top=max(top,at); bottom=min(bottom,at); }
+    for(uint r=0;r<16;r++) { uint at=w[p.pos+min(token0+r,p.batch-1)]; top=max(top,at); bottom=min(bottom,at); }
     uint begin=split*p.split, end=min(begin+p.split,last_slot+1);
     if(p.ring==0) end=min(end,top+1);
     if(begin>=end) return;
@@ -68,9 +69,10 @@ void main() {
     MAT(float16_t,gl_MatrixUseA) query[8];
     for(uint round=0;round<2;round++) {
         if(wave/4==round) {
-            uint base=p.q+(token0*p.heads+head)*DIM, dst=(wave%4)*16*DIM;
+            uint dst=(wave%4)*16*DIM;
             for(uint i=lane;i<16*DIM;i+=32) {
-                float x=uintBitsToFloat(w[base+(i/DIM)*p.heads*DIM+i%DIM]);
+                uint token=min(token0+i/DIM,p.batch-1);
+                float x=uintBitsToFloat(w[p.q+(token*p.heads+head)*DIM+i%DIM]);
                 if(dst+i<KEYS*DIM) keys[dst+i]=float16_t(x); else vals[dst+i-KEYS*DIM]=float16_t(x);
             }
         }
@@ -93,7 +95,7 @@ void main() {
 
     // This lane handles row lane/2 and keys (lane%2)*16 + 0..15 of each chunk.
     uint row=lane/2, half_keys=(lane%2)*16;
-    uint row_pos=w[p.pos+token0+row];
+    uint row_pos=w[p.pos+min(token0+row,p.batch-1)];
     uint mine=wave*16*KEYS;
     float scale=inversesqrt(float(DIM));
     float mx=-1.0/0.0, sum=0;
