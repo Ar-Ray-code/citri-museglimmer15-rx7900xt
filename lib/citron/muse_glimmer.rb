@@ -95,7 +95,7 @@ module Citron
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_prompt_attention muse_prompt_attention4].freeze
+    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -198,7 +198,7 @@ module Citron
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
         heads_total = kvheads * repeat
         split = prompt_split(args)
-        kernel = prompt_kernel(prompt_attention_kernel, [0, 0])
+        kernel = prompt_kernel(ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
         if @batch <= 16
@@ -300,19 +300,32 @@ module Citron
       @checkpoints[layer] = add_normalized(h, @pending)
     end
 
-    # The model's cache formats: sliding-window rings of `ring` slots hold
-    # BF16 (op 28); full caches hold 4-bit asymmetric groups of 32 channels,
-    # five words each (op 29), at every position for prompt-cache transfers.
-    def write_attention_cache(vec, blocks, ring)
+    # The model's cache formats. Sliding-window rings of `ring` slots hold
+    # values rounded to BF16 as FP16 (op 28): keys key-major, values in
+    # blocks of 16 slots, channel-major within a block, zeroed at setup so
+    # that unwritten slots weigh nothing. Full caches hold 4-bit asymmetric
+    # groups of 32 channels, five words each (op 29), at every position for
+    # prompt-cache transfers.
+    def write_attention_cache(vec, blocks, ring, value: false)
       if ring.zero?
         cache = reserve(@capacity * blocks * 5)
         @kv_layout << [cache, blocks * 5, 1]
         record(0, (blocks + 1) / 2, 29, vec, cache, @position, blocks)
       else
-        words = blocks * 16
-        cache = reserve(ring * words)
-        record(0, (words + 63) / 64, 28, vec, cache, @position, words, ring)
+        cache = ring_cache(vec, blocks*32, ring, @position, value)
       end
+      cache
+    end
+
+    # Allocations round up to whole 32-slot chunks, which prompt attention
+    # loads as tiles.
+    # 16-byte alignment lets prompt attention copy them in vector units.
+    def ring_cache(vec, values, ring, position, value, cache = nil)
+      cache ||= begin
+        @words = (@words + 3) & ~3
+        state((ring + 31) / 32 * 32 * values / 2)
+      end
+      record(0, (values + 63) / 64, 28, vec, cache, position, values, ring, value ? 1 : 0)
       cache
     end
 
@@ -336,7 +349,7 @@ module Citron
       freq = sliding ? meta('rope.freq_base_swa') : meta('rope.freq_base')
       blocks = kvheads * dim / 32
       # Only the K cache write depends on another of these four ops.
-      vc = write_attention_cache(v, blocks, ring)
+      vc = write_attention_cache(v, blocks, ring, value: true)
       @dispatches.last[3] = true
       qrot, krot = [[q, heads, 'q'], [k, kvheads, 'k']].map do |vec, n, name|
         y = alloc(dim * n)

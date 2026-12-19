@@ -1,6 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
 // Decode attention for eight query heads that share one K/V head, over
 // `chunks` 32-position chunks. Each K/V value is dequantized once for all
 // eight heads. The online softmax writes the same partials as
@@ -8,6 +10,7 @@
 // score and factor sum.
 layout(local_size_x=256) in;
 layout(binding=0, std430) buffer Arena { uint w[]; };
+layout(binding=0, std430) readonly buffer HalfArena { float16_t halves[]; };
 // ring: slots in a sliding-window cache (0 for a full cache); window: positions each query sees.
 #ifdef PROMPT
 struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,chunks,ring,window; uint pad[4]; };
@@ -24,16 +27,22 @@ shared float queries[HEADS*DIM];
 shared float scores[HEADS][32];
 shared float running_max[HEADS], running_sum[HEADS], rescale[HEADS];
 
-// Sliding-window caches (ring != 0) hold BF16 pairs; full caches hold 4-bit
+// Sliding-window caches (ring != 0) hold FP16 keys key-major and values in
+// blocks of 16 slots, channel-major within a block; full caches hold 4-bit
 // groups of 32: an FP16 scale and offset, then eight codes per word.
-float cached(uint base,uint at) {
-    if(p.ring!=0) {
-        uint word=w[base+at/2];
-        return uintBitsToFloat((at%2)==0 ? word<<16 : word&0xffff0000u);
-    }
+float quarter(uint base,uint at) {
     uint block=base+(at/32)*5;
     vec2 factors=unpackHalf2x16(w[block]);
     return (float((w[block+1+(at%32)/8]>>(4*(at%8)))&15u)+factors.y)*factors.x;
+}
+float cached_key(uint slot,uint kvhead,uint channel) {
+    uint at=(slot*p.kvheads+kvhead)*DIM+channel;
+    if(p.ring!=0) return float(halves[2*p.k+at]);
+    return quarter(p.k,at);
+}
+float cached_value(uint slot,uint kvhead,uint channel) {
+    if(p.ring!=0) return float(halves[2*p.v+(((slot/16)*p.kvheads+kvhead)*DIM+channel)*16+slot%16]);
+    return quarter(p.v,(slot*p.kvheads+kvhead)*DIM+channel);
 }
 
 void execute_token() {
@@ -59,9 +68,8 @@ void execute_token() {
             float dots[HEADS];
             for(uint h=0;h<HEADS;h++) dots[h]=0;
             if(visible) {
-                uint key_at=(slot*p.kvheads+kvhead)*DIM;
                 for(uint i=lane%16;i<DIM;i+=16) {
-                    float key=cached(p.k,key_at+i);
+                    float key=cached_key(slot,kvhead,i);
                     for(uint h=0;h<HEADS;h++) dots[h]+=key*queries[h*DIM+i];
                 }
             }
@@ -92,7 +100,7 @@ void execute_token() {
         for(uint i=0;i<count;i++) {
             uint slot=base+i;
             if(p.ring!=0 && (last-slot)%p.ring>=p.window) continue;
-            float value=cached(p.v,(slot*p.kvheads+kvhead)*DIM+channel);
+            float value=cached_value(slot,kvhead,channel);
             for(uint j=0;j<4;j++) acc[j]+=scores[heads+j][i]*value;
         }
         barrier();

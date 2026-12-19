@@ -78,7 +78,10 @@ module Citron
       @caches[layer] ||= begin
         blocks = meta('attention.head_count_kv') * meta('attention.key_length') / 32
         ring = meta('attention.sliding_window') + RING_EXTRA
-        [reserve(ring*blocks*16), reserve(ring*blocks*16), blocks, ring]
+        @words = (@words + 3) & ~3
+        keys = state(ring*blocks*16)
+        @words = (@words + 3) & ~3
+        [keys, state(ring*blocks*16), blocks, ring]
       end
     end
 
@@ -91,9 +94,9 @@ module Citron
 
     def write_kv(layer, k, v, position)
       kc, vc, blocks, ring = caches(layer)
-      # BF16 rings, as the target's sliding-window layers keep them.
-      record(0, (blocks*16+63)/64, 28, v, vc, position, blocks*16, ring)
-      record(0, (blocks*16+63)/64, 28, rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position), kc, position, blocks*16, ring)
+      # Rings as the target's sliding-window layers keep them.
+      ring_cache(v, blocks*32, ring, position, true, vc)
+      ring_cache(rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position), blocks*32, ring, position, false, kc)
     end
 
     # Committed rows' target features become each layer's context K/V.

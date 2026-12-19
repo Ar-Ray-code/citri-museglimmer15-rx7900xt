@@ -143,6 +143,11 @@ build/muse_selector.spv: shaders/muse_selector.comp | build
 build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -DWAVES=4 -O $< -o $@
 
+all: build/muse_prompt_attention_full.spv
+
+build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp | build
+	glslc --target-env=vulkan1.3 -DFULL_CACHE -O $< -o $@
+
 build/decode_muse_prompt.spv: shaders/decode.comp shaders/sampling_ops.glsl shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DMUSE -DPROMPT -O $< -o $@
 

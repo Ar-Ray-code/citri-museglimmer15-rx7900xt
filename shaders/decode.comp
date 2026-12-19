@@ -8,9 +8,14 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
 #endif
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) buffer Arena { uint w[]; };
+#ifdef MUSE
+layout(binding = 0, std430) buffer HalfArena { float16_t halves[]; };
+#endif
 #ifdef PROMPT
 struct TokenParams { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; };
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
@@ -484,17 +489,25 @@ void quantize_token() {
     if(lane%32==0) { put(q,scale); w[q+9]=uint(sum); }
     if(lane%4==0) w[q+1+(lane%32)/4]=packed;
 }
-// Sliding-window K/V: BF16 with ties to even, two values per word.
-// a vector, b cache, c position word, d words per position, e ring length.
+// Sliding-window K/V: values rounded to BF16 with ties to even, as the
+// model's spec stores them, held exactly in FP16 (saturating at 65504) so
+// that attention feeds them to FP16 matrix instructions directly. Keys are
+// key-major ([slot][head][channel]); values come in blocks of 16 slots,
+// channel-major within a block ([slot/16][head][channel][slot%16]), so that
+// V^T tiles load as row-major operands.
+// a vector, b cache, c position word, d values per position, e ring length,
+// f 1 for the value layout, g channels per head.
 void cache_bf16() {
 #ifdef PROMPT
     if(token>0 && w[p.c]==w[p.c-1]) return;
 #endif
     uint i=row*64+lane;
     if(i>=p.d) return;
-    uvec2 bits=floatBitsToUint(vec2(readf(p.a+2*i),readf(p.a+2*i+1)));
-    bits=(bits+0x7fffu+((bits>>16)&1u))>>16;
-    w[p.b+(w[p.c]%p.e)*p.d+i]=bits.x|(bits.y<<16);
+    uint bits=floatBitsToUint(readf(p.a+i));
+    float x=clamp(uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u),-65504.0,65504.0);
+    uint slot=w[p.c]%p.e;
+    uint at=p.f==0 ? slot*p.d+i : ((slot/16)*p.d+i)*16+slot%16;
+    halves[2*p.b+at]=float16_t(x);
 }
 // Full-attention K/V: 4-bit asymmetric groups of 32 channels, FP16 scale
 // and fractional offset (span/15, low/scale), codes rtne(x/scale - offset)
