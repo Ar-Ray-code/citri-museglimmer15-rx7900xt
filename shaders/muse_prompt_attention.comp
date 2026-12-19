@@ -164,11 +164,14 @@ void main() {
     for(uint round=0;round<(WAVES+3)/4;round++) {
         if(wave/4==round) {
             uint dst=(wave%4)*16*DIM;
-            for(uint i=lane;i<16*DIM;i+=32) {
-                uint token=min(token0+i/DIM,p.batch-1);
-                float x=uintBitsToFloat(w[p.q+(token*p.heads+head)*DIM+i%DIM]);
-                if(i%2==0) staged[dst/2+i/2]=packFloat2x16(f16vec2(x,uintBitsToFloat(w[p.q+(token*p.heads+head)*DIM+i%DIM+1])));
+            // Each lane's 32 pairs of channels load at once (a loop that
+            // stores after each load waits for it every time).
+            uint pairs[32];
+            [[unroll]] for(uint k=0;k<32;k++) {
+                uint i=lane+32*k, token=min(token0+i/(DIM/2),p.batch-1), at=p.q+(token*p.heads+head)*DIM+2*(i%(DIM/2));
+                pairs[k]=packFloat2x16(f16vec2(uintBitsToFloat(w[at]),uintBitsToFloat(w[at+1])));
             }
+            [[unroll]] for(uint k=0;k<32;k++) staged[dst/2+lane+32*k]=pairs[k];
         }
         barrier();
         if(wave/4==round) {

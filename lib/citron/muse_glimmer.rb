@@ -249,7 +249,7 @@ module Citron
     # (verification, the drafter's block) split the cache about 16 ways, so
     # that enough workgroups share the work; shorter ones pad to 16 rows.
     FULL_SPLIT = 8192
-    SHORT_SPLITS = 16
+    SHORT_SPLITS = 32
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
