@@ -1,21 +1,30 @@
 require_relative 'muse_glimmer'
 require_relative 'muse_sampling'
+require_relative 'muse_speculative'
 
 module Citron
   module Generation
     # Muse Glimmer completion: prompt batches up to the last prompt token,
     # then one token per step.
-    def muse(model, text, limit, context_size:, gpu_index:, seed:, prefill_batch:, start:, **sampling_options)
+    def muse(model, text, limit, context_size:, gpu_index:, seed:, prefill_batch:, start:, draft: nil,
+             dflash2_width: nil, dflash2_confidence: nil, **sampling_options)
       sampling = MuseSampling.for_prompt(text, model: model, **sampling_options)
       capacity = context_size || 262_144
       maximum = model.metadata.fetch('muse-glimmer.context_length')
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1, maximum)
       vocab = Vocab.open(model.path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
-      muse_generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, gpu_index: gpu_index, seed: seed,
-                    prefill_batch: prefill_batch, start: start) do |id|
+      emit = lambda do |id|
         STDOUT.write(Vocab.piece(vocab, id))
         STDOUT.flush
+      end
+      if draft
+        muse_speculative(model, vocab, ids, limit, draft, sampling: sampling, capacity: capacity, gpu_index: gpu_index,
+                         seed: seed, prefill_batch: prefill_batch, width: dflash2_width || 8,
+                         confidence: dflash2_confidence || 0.35, start: start, &emit)
+      else
+        muse_generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, gpu_index: gpu_index, seed: seed,
+                      prefill_batch: prefill_batch, start: start, &emit)
       end
     ensure
       Vocab.close(vocab) if vocab

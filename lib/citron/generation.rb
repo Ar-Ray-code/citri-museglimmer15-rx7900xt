@@ -12,9 +12,11 @@ module Citron
       start = clock
       model = GGUF.new(path)
       if model.metadata['general.architecture'] == 'muse-glimmer'
-        unsupported = { '--draft' => draft, '--langfix' => langfix, '--looped' => looped, '--dflash2-*' => [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |v| !v.nil? } }
+        unsupported = { '--langfix' => langfix, '--looped' => looped, '--dflash2-adaptive' => !dflash2_adaptive.nil? }
         unsupported.each { |option, value| raise ArgumentError, "#{option} is not supported for Muse Glimmer" if value }
-        return muse(model, text, limit, context_size: context_size, gpu_index: gpu_index, seed: seed,
+        raise ArgumentError, 'DFlash2 options require --draft' if !draft && (dflash2_confidence || dflash2_width)
+        return muse(model, text, limit, context_size: context_size, gpu_index: gpu_index, seed: seed, draft: draft,
+                    dflash2_width: dflash2_width, dflash2_confidence: dflash2_confidence,
                     prefill_batch: prefill_batch, start: start, **sampling_options)
       end
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)

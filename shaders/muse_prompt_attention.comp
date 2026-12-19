@@ -12,22 +12,28 @@
 // loaded from a matrix of row indices. A workgroup covers one split of the
 // cache and writes, per token, head and split, the partials that decode
 // attention writes: the weighted values, the maximum and the factor sum.
-layout(local_size_x=256) in;
+// WAVES query heads (one wave each) share each K/V head's staged chunk.
+#ifndef WAVES
+#define WAVES 8
+#endif
+layout(local_size_x=32*WAVES) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=0,std430) buffer FloatArena { float values[]; };
 // q: rotated queries of the batch's first token; pos: its position word;
-// partial: the partials of token `first`; split: cache slots per split;
+// partial: the partials of token `first`; split: cache slots per split, or 0
+// to size the splits from the batch's last position;
 // ring: slots in a sliding-window cache, or 0; window: positions a query
 // sees in such a cache; batch: tokens whose keys are in the cache. Rows past
 // the batch repeat its last token, and their partials go unused.
-layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch; } p;
+// noncausal: rows also see later positions (the DFlash2 drafter's block).
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal; } p;
 #define DIM 128
 #define KEYS 32
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared float16_t keys[KEYS*DIM], vals[KEYS*DIM];
-shared float scores[8*16*KEYS];
-shared float16_t probs[8*16*KEYS];
-shared float rescale[8*16], row_index[256];
+shared float scores[WAVES*16*KEYS];
+shared float16_t probs[WAVES*16*KEYS];
+shared float rescale[WAVES*16], row_index[256];
 
 float cached(uint base,uint at) {
     uint block=base+(at/32)*9;
@@ -38,11 +44,12 @@ uint last, last_slot;
 bool visible(uint slot,uint pos) {
     if(slot>last_slot) return false;
     uint at=p.ring==0 ? slot : last-(last-slot)%p.ring;
-    return at<=pos && (p.ring==0 || pos-at<p.window);
+    if(at>pos) return p.noncausal!=0;
+    return p.ring==0 || pos-at<p.window;
 }
 
 void stage(uint slot0,uint kvhead,bool with_values) {
-    for(uint i=gl_LocalInvocationIndex;i<KEYS*DIM;i+=256) {
+    for(uint i=gl_LocalInvocationIndex;i<KEYS*DIM;i+=32*WAVES) {
         uint slot=slot0+i/DIM;
         uint at=(slot*p.kvheads+kvhead)*DIM+i%DIM;
         bool live=slot<=last_slot;
@@ -54,20 +61,23 @@ void stage(uint slot0,uint kvhead,bool with_values) {
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
     uint split=gl_WorkGroupID.x, token0=p.first+gl_WorkGroupID.y*16;
-    uint head=gl_WorkGroupID.z*8+wave, kvhead=(gl_WorkGroupID.z*8)/(p.heads/p.kvheads);
+    uint head=gl_WorkGroupID.z*WAVES+wave, kvhead=(gl_WorkGroupID.z*WAVES)/(p.heads/p.kvheads);
     // The batch writes its keys before attention, so the highest written
     // position is the batch's last.
     last=w[p.pos+p.batch-1];
     last_slot=p.ring==0 ? last : min(last,p.ring-1);
     uint top=0,bottom=0xffffffffu;
     for(uint r=0;r<16;r++) { uint at=w[p.pos+min(token0+r,p.batch-1)]; top=max(top,at); bottom=min(bottom,at); }
-    uint begin=split*p.split, end=min(begin+p.split,last_slot+1);
-    if(p.ring==0) end=min(end,top+1);
+    // split 0: divide the written slots evenly among the splits, in whole
+    // chunks, as op 13 does when it merges them.
+    uint size=p.split!=0 ? p.split : ((last_slot+p.splits)/p.splits+KEYS-1)/KEYS*KEYS;
+    uint begin=split*size, end=min(begin+size,last_slot+1);
+    if(p.ring==0 && p.noncausal==0) end=min(end,top+1);
     if(begin>=end) return;
 
     // Stage the queries as FP16 through the K/V buffers, four waves at a time.
     MAT(float16_t,gl_MatrixUseA) query[8];
-    for(uint round=0;round<2;round++) {
+    for(uint round=0;round<(WAVES+3)/4;round++) {
         if(wave/4==round) {
             uint dst=(wave%4)*16*DIM;
             for(uint i=lane;i<16*DIM;i+=32) {
@@ -88,7 +98,7 @@ void main() {
     }
 
     // The row of each accumulator element, for rescaling.
-    row_index[gl_LocalInvocationIndex]=float(gl_LocalInvocationIndex/16);
+    for(uint i=gl_LocalInvocationIndex;i<256;i+=32*WAVES) row_index[i]=float(i/16);
     barrier();
     MAT(float,gl_MatrixUseAccumulator) rows;
     coopMatLoad(rows,row_index,0,16,gl_CooperativeMatrixLayoutRowMajor);
@@ -110,7 +120,7 @@ void main() {
                 uint slot=chunk+i;
                 if(slot>last_slot) break;
                 uint at=last-(last-slot)%p.ring;
-                any=at<=top && at+p.window>bottom;
+                any=(at<=top || p.noncausal!=0) && at+p.window>bottom;
             }
             if(!any) continue;
         }

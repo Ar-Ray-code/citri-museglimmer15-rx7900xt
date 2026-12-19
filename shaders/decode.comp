@@ -164,11 +164,14 @@ void rope_norm() {
         float x=readf(base+t)*readf(p.b+t)*inv;
         if(t<rot) {
 #ifdef MUSE
-            // Rotate adjacent pairs (llama.cpp's NORM rotary layout).
-            uint pair=t/2, other=t^1u;
+            // Rotate adjacent pairs (llama.cpp's NORM rotary layout), or with
+            // j set the two halves (NEOX, the DFlash2 drafter's layout).
+            bool neox=p.j!=0;
+            uint pair=neox ? t%(rot/2) : t/2, other=neox ? (t<rot/2 ? t+rot/2 : t-rot/2) : t^1u;
+            bool first_of_pair=neox ? t<rot/2 : (t&1u)==0;
             float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
             float y=readf(base+other)*readf(p.b+other)*inv;
-            x=x*cos(theta)+((t&1u)==0 ? -y : y)*sin(theta);
+            x=x*cos(theta)+(first_of_pair ? -y : y)*sin(theta);
 #else
             uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
 #ifdef QWEN4
@@ -281,7 +284,19 @@ void attention_long() {
     uint dim=p.d, head=row/(dim/16), channel=(row%(dim/16))*16+lane%16;
     uint pos=w[p.e];
     if(pos<p.h) return;
+#ifdef MUSE
+    // k set: tiles of a size derived from the batch's last position (word l)
+    // and the ring length m (0 for a full cache), as muse_prompt_attention
+    // sizes its splits.
+    uint size=p.g==0 ? 16 : p.g;
+    if(p.k!=0) {
+        uint slots=(p.m==0 ? w[p.l] : min(w[p.l],p.m-1))+1;
+        size=((slots+p.f-1)/p.f+31)/32*32;
+    }
+    uint part=lane/16, count=min(p.f,(pos-p.h)/size+1), stride=dim+2;
+#else
     uint part=lane/16, count=min(p.f,(pos-p.h)/(p.g==0 ? 16 : p.g)+1), stride=dim+2;
+#endif
     uint base=p.a+head*p.f*stride;
     float mx=-1.0/0.0;
     for(uint i=lane;i<count;i+=64) mx=max(mx,readf(base+i*stride+dim));
@@ -311,7 +326,12 @@ void attention_long() {
             put(dst+channel,acc);
             if(channel==0) { put(dst+dim,mx); put(dst+dim+1,denom); }
         } else {
+#ifdef MUSE
+            // The drafter's attention has no output gate.
+            put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
+#else
             put(p.c+head*dim+channel,acc/denom*sigmoid(readf(p.b+GATE_AT(head,dim)+channel)));
+#endif
         }
     }
 }
@@ -377,6 +397,28 @@ void argmax() {
 void softcap() {
     if(idx<p.b) put(p.a+idx,uintBitsToFloat(p.d)*tanh(readf(p.a+idx)*uintBitsToFloat(p.c)/uintBitsToFloat(p.d)));
 }
+// DFlash2 block convolution over two taps: the row and the one before it in
+// its block, weighted by the base plus each group's dynamic coefficient.
+// a: input rows, b: dynamic coefficients (groups x taps x sides), c: base
+// (width x taps x sides), d: output, e: side, f: residual or 0, g: width,
+// h: channels per group, i: the row's index in its block (prompt rows).
+void block_convolution() {
+    if(idx>=p.g) return;
+    uint groups=p.g/p.h, group=idx/p.h;
+#ifdef PROMPT
+    uint row=token;
+#else
+    uint row=0;
+#endif
+    float v=0;
+    for(uint tap=0;tap<2;tap++) {
+        if(tap>row) break;
+        float weight=readf(p.b+group+groups*(tap+2*p.e))+readf(p.c+idx+p.g*(tap+2*p.e));
+        v+=weight*readf(p.a+idx-tap*p.g);
+    }
+    if(p.f!=0) v+=readf(p.f+idx);
+    put(p.d+idx,v);
+}
 // Each recent token occurs in exactly one lane. Apply the penalties before
 // the top-k reduction.
 void penalize() {
@@ -422,6 +464,7 @@ void execute_token() {
     case 11: argmax(); break;
 #ifdef MUSE
     case 23: softcap(); break;
+    case 24: block_convolution(); break;
     case 32: top_candidates(); break;
     case 42: penalize(); break;
 #endif

@@ -1,0 +1,158 @@
+require_relative 'muse_verifier'
+require_relative 'muse_drafter'
+require_relative 'muse_sampling'
+require_relative 'dflash2'
+
+module Citron
+  # Runs the Muse Glimmer drafter: each forecast first injects up to sixteen
+  # staged rows of committed target features, so a backlog takes several
+  # runs. Features travel through the host.
+  class MuseDraft
+    def self.open(draft, target, capacity, gpu_index: nil)
+      graph = MuseDrafter.new(draft, target, capacity)
+      embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
+      graph.run(resident: true, gpu_index: gpu_index) do |ctx, arena, _|
+        yield new(graph, ctx, arena, embedding, target.metadata.fetch('muse-glimmer.embedding_length'))
+      end
+    ensure
+      embedding&.close
+    end
+
+    def initialize(graph, ctx, arena, embedding, width)
+      @graph, @ctx, @arena, @embedding, @width = graph, ctx, arena, embedding, width
+      @row_bytes = MuseDrafter::LAYERS*width*4
+      @pending = []
+      mask = embedding.gather([graph.mask])
+      @arena[(graph.input+width)*4, mask.bytesize*(MuseDrafter::BLOCK-1)] = mask*(MuseDrafter::BLOCK-1)
+    end
+
+    # Stage the feature rows of consecutive committed positions.
+    def inject(position, features)
+      (features.bytesize/@row_bytes).times do |i|
+        @pending << [position+i, features.byteslice(i*@row_bytes, @row_bytes)]
+      end
+    end
+
+    # The forecast for the block at pos..pos+15 that starts with the anchor,
+    # as dflash2.comp's lattice rows: sixteen candidates and 256 scores per
+    # proposal row.
+    attr_reader :seconds
+
+    def lattice(pos, anchor)
+      @seconds ||= Hash.new(0.0)
+      loop do
+        forecast(@pending.shift(MuseDrafter::BLOCK), pos, anchor)
+        break if @pending.empty?
+      end
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      result = @arena[@graph.output*4, @graph.lattice_bytes]
+      @seconds[:read] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+      result
+    end
+
+    # GPU times of the last run, by kernel.
+    def times = @graph.prompt_times(@ctx)
+
+    private
+
+    def forecast(rows, pos, anchor)
+      data = rows.map(&:last).join
+      @arena[@graph.features*4, data.bytesize] = data unless data.empty?
+      # Without rows, row 0 writes into a block slot the forecast overwrites.
+      injected = rows.empty? ? [pos+MuseDrafter::BLOCK-1] : rows.map(&:first)
+      injected += [injected.last]*(MuseDrafter::BLOCK-injected.size)
+      @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected.pack('L<*')
+      @arena[@graph.position*4, 4*MuseDrafter::BLOCK] = (pos...pos+MuseDrafter::BLOCK).to_a.pack('L<*')
+      @embedding.gather([anchor]) { |bytes| @arena.pointer(@graph.input*4, bytes) }
+      @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      Compute.check(Compute.run_chain([@ctx], 1, 1))
+      @seconds[:run] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+      @seconds[:runs] += 1
+    end
+  end
+
+  module Generation
+    # DFlash2 decode: the drafter forecasts a block after each anchor, and the
+    # target verifies the anchor and up to width-1 proposals in one pass.
+    def muse_speculative(model, vocab, ids, limit, draft_path, sampling:, capacity:, gpu_index: nil, seed: 42,
+                         prefill_batch: nil, width: 8, confidence: 0.35, start: clock)
+      raise ArgumentError, 'Muse Glimmer DFlash2 widths are 2 to 8' unless width.between?(2, 8)
+      available = capacity - ids.size
+      raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
+      return if available.zero?
+      limit = [limit || capacity, available].min
+      draft = GGUF.new(draft_path)
+      sampling = sampling.for_generation(vocab, ids)
+      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
+      rng, draft_rng = Random.new(seed), Random.new(seed ^ 0x85ebca6b)
+      batch = [prefill_batch || muse_prefill_batch(ids.size-1), 8].max
+      taps = draft.metadata.fetch('dflash.target_layers')
+      window = draft.metadata.fetch('dflash.attention.sliding_window')
+      MuseVerifier.open(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling, gpu_index: gpu_index) do |v|
+        MuseDraft.open(draft, model, capacity, gpu_index: gpu_index) do |d|
+          warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target layers #{taps.join(',')}"
+          ready = clock
+          warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
+          prompt = ids[0...-1]
+          # The drafter's sliding window needs the last positions' features.
+          tail = [prompt.size-window, 0].max
+          v.prefill(prompt) do |pos, n|
+            from = [tail, pos].max
+            d.inject(from, v.features(from-pos, pos+n-from)) if pos+n > from
+          end
+          v.penalty_history = prompt
+          prefill_seconds = clock-ready
+          row = v.step(ids.last)
+          d.inject(ids.size-1, v.features(0, 1))
+          anchor = sampling.sample(row, rng)
+          first = clock
+          rounds = emitted = proposed = accepted = 0
+          elapsed = Hash.new(0.0)
+          emit = lambda do |id|
+            break false if Vocab.eog?(vocab, id)
+            yield id
+            emitted += 1
+            emitted < limit
+          end
+          live = emit.call(anchor)
+          while live
+            sampling = sampling.after_token(anchor)
+            pos = v.position
+            t = clock
+            proposals = pos+width <= capacity ? DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence) : []
+            elapsed[:draft] += clock-t
+            t = clock
+            rows = v.verify([anchor]+proposals.map(&:first))
+            elapsed[:verify_run] += clock-t
+            good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
+            v.commit(1+good)
+            t = clock
+            d.inject(pos, v.features(0, 1+good))
+            elapsed[:features] += clock-t
+            rounds += 1
+            if rounds == 20 && ENV['CITRON_PROFILE_DRAFT']
+              d.times.sort_by { |_, ms| -ms }.each { |name, ms| warn 'draft GPU %-50s %8.3f ms' % [name, ms] }
+              if proposals.size == width-1
+                v.verification_times(width).sort_by { |_, ms| -ms }.each { |name, ms| warn "verify #{width} GPU %-50s %8.3f ms" % [name, ms] }
+              end
+            end
+            accepted += good
+            proposed += proposals.size
+            proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
+            anchor = next_id
+            live = emit.call(anchor) if live
+          end
+          seconds = clock-first
+          warn 'prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)' % [prompt.size, batch, prefill_seconds, prompt.size/prefill_seconds] if prompt.size > 0
+          warn 'first token %.3f s from ready, %d emitted, %.2f emitted tokens/s' % [first-ready, emitted, [emitted-1, 0].max/seconds]
+          if rounds.positive?
+            warn '%d rounds, %d/%d accepted, %.3f emitted tokens/round' % [rounds, accepted, proposed, (emitted-1).to_f/rounds]
+            elapsed.each { |name, s| warn '%.3f ms/round %s' % [s*1000/rounds, name] }
+            d.seconds&.each { |name, s| warn '%.3f %s/round drafter %s' % [name == :runs ? s/rounds : s*1000/rounds, name == :runs ? '' : 'ms', name] }
+          end
+        end
+      end
+    end
+  end
+end

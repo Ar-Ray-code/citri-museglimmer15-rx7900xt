@@ -1,0 +1,183 @@
+require_relative 'muse_glimmer'
+
+module Citron
+  # Meta's DFlash2 drafter for Muse Glimmer, as llama.cpp's dflash2 graph
+  # runs it, recorded as one sixteen-row prompt schedule. The schedule first
+  # injects up to sixteen committed rows (target features through fc and
+  # the encoder norm into each layer's K/V), then forecasts the block: the
+  # anchor and fifteen mask tokens through five non-causal layers with
+  # block convolutions, the target's output head, top-16 candidates per
+  # proposal row and the selector's transition scores. Injected rows past
+  # the committed count repeat a position, which writes no K/V. The block's
+  # provisional K/V sit at the positions that committed rows later overwrite.
+  class MuseDrafter < MuseGlimmer
+    BLOCK = 16
+    CANDIDATES = 16
+    RANK = 256
+    LAYERS = 5
+    # Each layer's K/V ring holds the window plus the block and an injection.
+    RING_EXTRA = 2*BLOCK
+    LATTICE_WORDS = CANDIDATES + CANDIDATES*CANDIDATES
+    # Verification takes up to eight rows: the anchor and seven proposals.
+    PROPOSALS = 7
+    attr_reader :features, :inject_position, :anchor, :taps, :mask
+
+    def initialize(draft, target, capacity)
+      meta = draft.metadata
+      expected = { 'block_count' => LAYERS, 'block_size' => BLOCK, 'attention.causal' => 0, 'conv_kernel_size' => 2,
+                   'selector_rank' => RANK, 'selector_top_k' => CANDIDATES, 'attention.key_length' => 128,
+                   'embedding_length' => target.metadata.fetch('muse-glimmer.embedding_length') }
+      unless meta['general.architecture'] == 'dflash' && expected.all? { |k, v| meta["dflash.#{k}"] == v } &&
+             meta.fetch('dflash.target_layers').size == LAYERS && meta['dflash.attention.sliding_window_pattern'] == [1]*LAYERS
+        raise ArgumentError, 'expected a Muse Glimmer DFlash2 drafter'
+      end
+      @target = target
+      @taps = meta.fetch('dflash.target_layers')
+      @mask = meta.fetch('tokenizer.ggml.mask_token_id')
+      @vocab = target.tensors.fetch('output.weight').dims.last
+      super(draft, 0...LAYERS, capacity, batch: BLOCK)
+    end
+
+    def lattice_bytes = PROPOSALS*LATTICE_WORDS*4
+
+    private
+
+    def meta(key) = @model.metadata.fetch("dflash.#{key}")
+    def extra_inputs = [[@features, LAYERS*@emb], [@inject_position, 1], [@anchor, 1]]
+    def noncausal? = true
+    def prompt_attention_waves = meta('attention.head_count') / meta('attention.head_count_kv')
+    def prompt_attention_kernel = "muse_prompt_attention#{prompt_attention_waves}"
+    # Only the prompt schedule runs.
+    def record_scalar_grids(ctx); end
+
+    def record_aux_outputs(ctx, width)
+      Compute.output(ctx, @output*4, lattice_bytes)
+    end
+
+    def weight_row_bytes(t, expand) = expand ? t.dims.first*2 : super
+
+    # The output head is the target's.
+    def weight(name)
+      return super unless name == 'output.weight' && @layer.nil?
+      @head ||= [reserve((Weights.row_size(@target.tensors.fetch(name))*@vocab+3)/4), @target.tensors.fetch(name), false]
+    end
+
+    def upload_extra_parameters(arena)
+      super
+      offset, t, = @head
+      File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
+      File.open(@model.path, 'rb') do |io|
+        [[@predecessor, 'selector_predecessor.weight'], [@successor, 'selector_successor.weight']].each do |at, name|
+          Weights.load(io, @model.tensors.fetch(name), arena+at*4, false)
+        end
+      end
+    end
+
+    def caches(layer)
+      @caches ||= {}
+      @caches[layer] ||= begin
+        blocks = meta('attention.head_count_kv') * meta('attention.key_length') / 32
+        ring = meta('attention.sliding_window') + RING_EXTRA
+        [reserve(ring*blocks*9), reserve(ring*blocks*9), blocks, ring]
+      end
+    end
+
+    def rotate(vec, name, heads, position)
+      dim = meta('attention.key_length')
+      y = alloc(dim * heads)
+      record(0, heads, 5, vec, weight(name + '.weight').first, y, dim, dim, dim, position, @eps, bits(meta('rope.freq_base')), 1)
+      y
+    end
+
+    def write_kv(layer, k, v, position)
+      kc, vc, blocks, ring = caches(layer)
+      record(0, blocks, 6, v, vc, position, blocks, ring)
+      record(0, blocks, 6, rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position), kc, position, blocks, ring)
+    end
+
+    # Committed rows' target features become each layer's context K/V.
+    def inject
+      @features = alloc(LAYERS*@emb)
+      @inject_position = alloc(1)
+      @anchor = alloc(1)
+      @layer = nil
+      g = prepared_norm(matrix('fc', @features), 'enc.output_norm', rms_eps).first
+      LAYERS.times do |layer|
+        @layer = layer
+        write_kv(layer, matrix('attn_k', g), matrix('attn_v', g), @inject_position)
+      end
+    end
+
+    def convolution(x, dynamic, side, residual = 0)
+      y = alloc(@emb)
+      record(0, (@emb+63)/64, 24, x, dynamic, weight(@conv_base).first, y, side, residual, @emb, meta('conv_group_size'))
+      y
+    end
+
+    def block_attention(q, layer)
+      dim, heads, kvheads = %w[key_length head_count head_count_kv].map { |k| meta("attention.#{k}") }
+      kc, vc, _, ring = caches(layer)
+      out = alloc(dim * heads)
+      record(1, [1, heads/prompt_attention_waves], q, kc, vc, 0, @position, dim, kvheads, heads/kvheads, 1, 1, ring,
+             meta('attention.sliding_window'))
+      record(0, heads * (dim/16), 13, 0, 0, out, dim, @position, 1, 32)
+      out
+    end
+
+    def build_layer(x, layer)
+      inject if layer.zero?
+      @layer = layer
+      heads, kvheads = meta('attention.head_count'), meta('attention.head_count_kv')
+      n = norm(x, 'attn_norm', @emb)
+      dynamic = matrix('attn_conv_proj', n)
+      @conv_base = 'attn_conv_base'
+      c = convolution(n, dynamic, 0)
+      q, k, v = %w[attn_q attn_k attn_v].map { |name| matrix(name, c) }
+      write_kv(layer, k, v, @position)
+      out = matrix('attn_output', block_attention(rotate(q, 'attn_q_norm', heads, @position), layer))
+      h = convolution(out, dynamic, 1, x)
+      n = norm(h, 'ffn_norm', @emb)
+      dynamic = matrix('ffn_conv_proj', n)
+      @conv_base = 'ffn_conv_base'
+      c = convolution(n, dynamic, 0)
+      ffn = matrix('ffn_down', fused_projection(c, weight('ffn_gate.weight'), second: weight('ffn_up.weight')))
+      out = convolution(ffn, dynamic, 1, h)
+      layer == LAYERS-1 ? lattice(out) : out
+    end
+
+    def direct(kernel, params, groups, rows) = direct_variant(kernel, nil, params, groups, rows)
+
+    def direct_variant(kernel, formats, params, groups, rows)
+      @dispatches << [:direct, nil, [prompt_kernel(kernel, formats), params.pack('L*').ljust(64, "\0"), groups, rows]]
+    end
+
+    # Top-16 candidates of the proposal rows that verification can take
+    # (block rows 1 to 7) and their transition scores. The output head
+    # projects block rows 1 to 8 in one eight-row pass.
+    def lattice(x)
+      @layer = nil
+      y = prepared_norm(x, 'output_norm', rms_eps).first
+      gate = matrix('selector_hidden', y)
+      offset, t, = weight('output.weight')
+      cols, = t.dims
+      logits = reserve(8*@vocab)
+      params = [y+cols, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, normalizer(y)+1, @table_offset, @vocab]
+      direct_variant('tile_prompt', [projection_format(t), 0], params, @vocab/4, 1)
+      @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
+      rows = PROPOSALS
+      lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
+      input, count, pass = logits, @vocab, 0
+      loop do
+        groups = (count+255)/256
+        out = lists[pass%2]
+        direct('dflash2_top16', [input, out, count, pass.zero? ? 0 : 1], groups, rows)
+        input = out
+        break if groups == 1
+        count, pass = groups*CANDIDATES, pass+1
+      end
+      result = alloc(@emb)
+      direct('muse_selector', [input, result, @predecessor, @successor, gate, @anchor], CANDIDATES*CANDIDATES, rows)
+      result
+    end
+  end
+end

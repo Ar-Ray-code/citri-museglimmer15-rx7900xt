@@ -56,7 +56,7 @@ module Citron
     # need no barrier between them.
     def mark_independent_projections
       @dispatches.each_cons(2) do |a, b|
-        next unless [a, b].all? { |kernel, _, _| kernel >= KERNELS.size }
+        next unless [a, b].all? { |kernel, _, _| kernel.is_a?(Integer) && kernel >= KERNELS.size }
         pa, pb = a[2], b[2]
         next unless pa[0, 2] == pb[0, 2] && pa[2] != pb[2] && pa[6].zero? && pb[6].zero?
         a[3] = true
@@ -96,13 +96,21 @@ module Citron
     def attention_shader = 'muse_attention'
     def prepare_shader = 'prepare_muse'
     def tile_formats = TILES
-    def variant_loader(shader) = %w[tile_matvec qwen4_backbone_wmma muse_prompt_attention].include?(shader) ? :add_wave32_variant : super
+    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_prompt_attention muse_prompt_attention4].freeze
+    def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
+    # Matrix prompt attention stages each K/V chunk for this many query heads.
+    def prompt_attention_waves = 8
+    def prompt_attention_kernel = 'muse_prompt_attention'
+    def noncausal? = false
 
     PROMPT_SHADERS = %w[decode_muse_prompt muse_attention_prompt prepare_muse_prompt].freeze
     def prompt_shader(kernel) = PROMPT_SHADERS.fetch(kernel)
 
     # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
-    def token_fields(op) = op == 10 ? [1,2,3,4] : super
+    # Op 10 reads the residual, the weighted branch and the branch's RMS
+    # factor; the head ops read and write their own rows.
+    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 32 => [1,2], 42 => [1,2] }.freeze
+    def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
     # Attention advances q, the partials and the position. A prepare that adds
     # a normalized branch also advances the branch's RMS factor.
@@ -117,6 +125,13 @@ module Citron
     def schedule_projection(kernel, groups, args)
       first, second = @variants.key(kernel)
       rows = args[9]
+      if @batch < 8
+        # Verification widths under eight read each weight once for all rows.
+        params = args.dup
+        params[14] = @batch
+        @prompt_dispatches << [prompt_kernel('qwen4_verify_partial', [first, second]), params.pack('L16'), groups, 1]
+        return
+      end
       unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? &&
              first == TILES.fetch('Q4_K').first && [0, first].include?(second)
         return super
@@ -136,15 +151,15 @@ module Citron
     end
 
     # Matrix prompt attention covers a sliding-window ring in one split and
-    # a full cache in splits of FULL_SPLIT slots. Batches shorter than 16
-    # (verification) pad to 16 rows and split the cache about 16 ways, so
-    # that enough workgroups share the work.
+    # a full cache in splits of FULL_SPLIT slots. Batches of up to 16 rows
+    # (verification, the drafter's block) split the cache about 16 ways, so
+    # that enough workgroups share the work; shorter ones pad to 16 rows.
     FULL_SPLIT = 8192
     SHORT_SPLITS = 16
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
-      return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch < 16
+      return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch <= 16
       return args[10] unless args[10].zero?
       matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
     end
@@ -157,6 +172,7 @@ module Citron
       @gate_up_rows = {}
       @prompt_partials = {}
       @dispatches.each do |kernel, _, args|
+        next unless kernel.is_a?(Integer)
         if kernel == 1
           stride = prompt_partial_stride(args)
           @prompt_partials[stride] ||= begin
@@ -184,13 +200,18 @@ module Citron
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
         heads_total = kvheads * repeat
         split = prompt_split(args)
-        kernel = prompt_kernel('muse_prompt_attention', [0, 0])
+        kernel = prompt_kernel(prompt_attention_kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
+        if @batch <= 16
+          # Short batches size their splits from the batch's last position.
+          split = 0
+          collect[7], collect[11], collect[12], collect[13] = 1, 1, pos+@batch-1, ring
+        end
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
-          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch]
-          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, heads_total/8], (count+15)/16]
+          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0]
+          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, heads_total/prompt_attention_waves], (count+15)/16]
           prompt_op(0, heads, collect, first, count)
         end
         return
@@ -266,6 +287,7 @@ module Citron
       @layer = layer
       x = embedding_norm(x) if layer.zero?
       h, y = add_and_norm(x, @pending, 'attn_norm')
+      layer_input(h, layer)
       h, y = add_and_norm(h, prepared_norm(attention(y), 'post_attention_norm', POST_NORM_EPS), 'ffn_norm')
       ffn = fused_projection(y, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
       @pending = prepared_norm(matrix('ffn_down', ffn), 'post_ffw_norm', POST_NORM_EPS)
@@ -281,6 +303,9 @@ module Citron
       record(0, blocks, 6, vec, cache, @position, blocks, ring)
       cache
     end
+
+    # The residual stream entering a layer, for subclasses that read it.
+    def layer_input(h, layer); end
 
     def head_input(x) = prepared_norm(x, 'output_norm', rms_eps).first
     def rms_eps = meta('attention.layer_norm_rms_epsilon')
