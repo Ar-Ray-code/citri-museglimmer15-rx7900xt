@@ -86,6 +86,14 @@ begin
       if profile && generated.between?(1, 32)
         active.each { |graph, ctx, _| graph.gpu_times(ctx).each { |name, ms| profile[name] += ms } }
         profiled += 1
+        # CITRON_TICKS=1: the first layer group's dispatch timeline (start and
+        # end in microseconds from the group's first dispatch) at token 16.
+        if ENV['CITRON_TICKS'] && generated == 16
+          graph, ctx, _ = active.first
+          ticks = graph.gpu_ticks(ctx)
+          origin = ticks.map { |_, start, _| start }.min
+          ticks.each { |label, start, finish| warn 'tick %-32s %9.2f %9.2f %7.2f' % [label, (start-origin)/1e3, (finish-origin)/1e3, (finish-start)/1e3] }
+        end
       end
       id = active.last.last[graphs.last.output*4, 4].unpack1('L<')
       break if Citron::Vocab.eog?(vocab, id)

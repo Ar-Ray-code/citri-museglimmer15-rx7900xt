@@ -126,7 +126,7 @@ module Citron
     # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
     # Op 10 reads the residual, the weighted branch and the branch's RMS
     # factor; the head ops read and write their own rows.
-    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5],
+    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5], 33 => [1,2,3,5,6,10],
                     28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
@@ -189,6 +189,15 @@ module Citron
     end
 
     def prompt_op(kernel, groups, args, first, count)
+      # Op 33 reduces a token's statistics in every workgroup, which is
+      # cheap for one token; prompt batches run op 30 once per token, then
+      # op 27.
+      if kernel.zero? && args[0] == 33
+        x, b, factor, norm_weight, stats, qx, blocks, eps, width, scale = args[1, 10]
+        prompt_op(0, 1, [30, stats, scale, blocks, eps, width] + [0]*10, first, count)
+        prompt_op(0, groups, [27, x, b, factor, norm_weight, scale, qx] + [0]*9, first, count)
+        return
+      end
       if kernel.zero? && (fused = @fused_stats&.[](args.object_id))
         @redirected_stats = fused
         return
@@ -308,7 +317,8 @@ module Citron
 
     # The model's activation quantization (int8, one scale per token) of a
     # norm's output, after adding a normalized branch to the residual stream
-    # (op 26 block statistics, op 30 the token's scale, op 27 quantization). Returns [residual, Q8 input];
+    # (op 26 block statistics, then op 33: in prompt batches op 30 the
+    # token's scale and op 27 quantization). Returns [residual, Q8 input];
     # the Q8 input stands for the normalized vector in the projections.
     def input_norm(x, branch, name)
       raise ArgumentError, "quantized widths must be multiples of 256, not #{@emb}" unless (@emb % 256).zero?
@@ -318,8 +328,7 @@ module Citron
       b, factor = branch || [0, 0]
       norm_weight = weight(name + '.weight').first
       record(0, @emb / 256, 26, x, b, factor, h, norm_weight, stats)
-      record(0, 1, 30, stats, scale = alloc(2), blocks, @eps, @emb)
-      record(0, @emb / 256, 27, x, b, factor, norm_weight, scale, qx)
+      record(0, @emb / 256, 33, x, b, factor, norm_weight, stats, qx, blocks, @eps, @emb, alloc(2))
       @quantized[qx] = qx
       [branch ? h : x, qx]
     end
@@ -329,8 +338,7 @@ module Citron
       raise ArgumentError, "quantized widths must be multiples of 256, not #{cols}" unless (cols % 256).zero?
       stats, qx = alloc(2 * cols / 32), alloc(10 * cols / 32)
       record(0, cols / 256, 26, x, 0, 0, 0, 0, stats)
-      record(0, 1, 30, stats, scale = alloc(2), cols / 32, 0, cols)
-      record(0, cols / 256, 27, x, 0, 0, 0, scale, qx)
+      record(0, cols / 256, 33, x, 0, 0, 0, stats, qx, cols / 32, 0, cols, alloc(2))
       qx
     end
 
