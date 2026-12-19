@@ -65,6 +65,29 @@ float silu(float x) { return x * sigmoid(x); }
 #else
 #define GATE_AT(head,dim) (((head)*2+1)*(dim))
 #endif
+#ifdef MUSE
+// As below, eight elements' loads at a time (the strided loops waited for
+// each load), with the sum kept in the same order.
+void norm() {
+    uint base = p.a + row*p.d;
+    float ss = 0;
+    for (uint t0=lane; t0<p.d; t0+=512) {
+        float x[8];
+        for (uint u=0; u<8; u++) x[u]=readf(base+min(t0+64*u,p.d-1));
+        for (uint u=0; u<8; u++) if (t0+64*u<p.d) ss += x[u]*x[u];
+    }
+    float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
+    for (uint t0=lane; t0<p.d; t0+=512) {
+        float x[8], g[8];
+        for (uint u=0; u<8; u++) {
+            uint t=min(t0+64*u,p.d-1);
+            x[u]=readf(base+t);
+            g[u]=readf(p.b+row*p.f+t);
+        }
+        for (uint u=0; u<8; u++) if (t0+64*u<p.d) put(p.c+row*p.d+t0+64*u, x[u]*inv*g[u]);
+    }
+}
+#else
 void norm() {
     uint base = p.a + row*p.d;
     float ss = 0;
@@ -72,6 +95,7 @@ void norm() {
     float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
     for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+row*p.f+t));
 }
+#endif
 void convolution() {
     if (idx >= p.e) return;
     uint hist = p.c + idx*3, filter_at = p.b + idx*4;

@@ -70,7 +70,7 @@ module Citron
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -117,7 +117,7 @@ module Citron
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
+    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -146,6 +146,14 @@ module Citron
       first, second = @variants.key(kernel)
       rows = args[9]
       q4 = TILES.fetch('Q4_K').first
+      # The drafter's BF16 tensors, expanded to FP16 at load.
+      if @batch.between?(2, 16) && first == 1 && second.zero? && (args[3] % 64).zero? && (rows % 16).zero? &&
+         args[6].zero? && args[7].zero? && ENV['CITRON_MUSE_VERIFY_TILE'] != '1'
+        params = args.dup
+        params[12] = @batch
+        @prompt_dispatches << [prompt_kernel('muse_verify_f16', [first, 0]), params.pack('L16'), rows/16, 1]
+        return
+      end
       if @batch.between?(2, 16) && first == q4 && [0, q4].include?(second) && (args[3] % 256).zero? &&
          (rows % 32).zero? && args[7].zero? && ENV['CITRON_MUSE_VERIFY_TILE'] != '1'
         return schedule_verify_projection(first, second, args)
