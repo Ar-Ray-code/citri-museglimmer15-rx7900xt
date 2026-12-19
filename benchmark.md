@@ -2,16 +2,16 @@
 
 ## Muse Glimmer 1.5 DFlash2 on the RX 7900 XTX
 
-Branch `muse-glimmer` at `587a3a3`, Meta's drafter, greedy, 200 output tokens, an 8,192-token context. Rates are emitted tokens/s.
+Branch `muse-glimmer` at `f9c56c6`, Meta's drafter, greedy, 200 output tokens, an 8,192-token context. Rates are emitted tokens/s.
 
-| Prompt | Before `fd05074` | `fa40a9f` | `5ca19b3` | `587a3a3` | Tokens per round |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| code-high | 97.2 | 116.1 | 118.3 | 128.7 | 3.98 |
-| code-low | 81.0 | 101.2 | 105.4 | 110.5 | 3.32 |
-| math-high | 125.9 | 175.1 | 184.9 | 180.3 | 5.53 |
-| math-low | 116.4 | 142.5 | 147.4 | 162.4 | 4.98 |
-| prose-high | 71.5 | 81.5 | 83.3 | 94.6 | 2.80 |
-| prose-low | 68.1 | 79.9 | 86.4 | 76.5 | 2.21 |
+| Prompt | Before `fd05074` | `fa40a9f` | `5ca19b3` | `587a3a3` | `f9c56c6` | Tokens per round |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| code-high | 97.2 | 116.1 | 118.3 | 128.7 | 144.6 | 3.98 |
+| code-low | 81.0 | 101.2 | 105.4 | 110.5 | 121.1 | 3.32 |
+| math-high | 125.9 | 175.1 | 184.9 | 180.3 | 200.7 | 5.53 |
+| math-low | 116.4 | 142.5 | 147.4 | 162.4 | 180.4 | 4.98 |
+| prose-high | 71.5 | 81.5 | 83.3 | 94.6 | 104.1 | 2.80 |
+| prose-low | 68.1 | 79.9 | 86.4 | 76.5 | 83.1 | 2.21 |
 
 Since `a101f21` verification computes each projection as decode does, so the greedy texts diverge from earlier runs' at near-ties and the tokens per round change with them (math-high 6.22 to 5.53, prose-low 2.80 to 2.21); the time per round is the comparable figure.
 
@@ -42,7 +42,7 @@ The projections run at 79% of the floor. Ablating `muse_verify_rows` on ffn_down
 
 The small ops move almost no data. About 600 dependent dispatches per verification each pay a 0.6 us barrier plus their own serial latency, and memory is idle while they run.
 
-### Drafter: 4.60 ms on the GPU, about 2 ms more on the host per round
+### Drafter at `ce2f421`: 4.60 ms on the GPU, about 2 ms more on the host per round
 
 | Component | Measured | Floor at 885 GB/s | Limit |
 | --- | ---: | ---: | --- |
@@ -56,7 +56,18 @@ The small ops move almost no data. About 600 dependent dispatches per verificati
 | submission, with a fixed 2.1 MB feature copy | 0.30 ms | | copies 16 rows whatever is committed |
 | **GPU run** | **4.60 ms** | **2.78 ms** | |
 
-The host adds about 0.4 ms of Ruby work per forecast, about 0.6 ms of proposal selection, and 0.75 ms to copy the committed rows' features from the verifier through the host. Main's Qwen4 drafter binds the target's feature taps to the drafter, queues the injection with the forecast and copies only what it needs.
+The host added about 1 ms of Ruby work per forecast (staging the rows' features and the inputs) and 0.75 ms to copy the committed rows' features from the verifier through the host.
+
+Since then, as main's Qwen4 drafter does, the drafter runs on the target's device and gathers the committed rows from the target's tap groups on the GPU (`af745ee`), and a forecast copies only the anchor's embedding and a few words. The eight head rows run on `muse_verify_rows8` instead of the sixteen-row `muse_verify_int8` (`f9c56c6`). A round's drafting fell from 6.6 to 4.6 ms (a drafter run 4.45 ms) and verification from 23.6 to 22.9 ms (no tap readback), with unchanged outputs: the six-prompt average rose from 125.5 (`587a3a3`) to 139.0 tokens/s.
+
+### What is left
+
+At `f9c56c6` a math-low round takes 27.6 ms against the 19.6 ms floor:
+
+- Verification projections, about 3.8 ms over their floor. The largest part is the row kernel's vector arithmetic, which does not overlap the loads although the vector units are less than half busy: deeper prefetch (two chunks ahead) and taking activations from registers instead of shared memory changed nothing. The cause is not identified yet.
+- Small ops between projections, about 3 ms in verification and 0.75 ms in the drafter. Memory is idle while they run, and within one queue every barrier waits for all earlier work, so a weight prefetch cannot run beside them. Main's `experiment/weight-stream` streamed the next weights on a second queue (a synthetic loop gained 27%, Qwen4 decode about 3.5%).
+- The drafter's sixteen-row projections on `muse_verify_int8`, about 0.5 ms over their floor: its loads alone are as slow as the whole kernel (16-byte pieces of sixteen rows per instruction).
+- Sixteen-way attention splits are not a lever: 16, 32 and 64 splits give the same verification time within 0.3 ms.
 
 ### Changes
 
