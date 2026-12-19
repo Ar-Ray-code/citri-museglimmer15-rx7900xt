@@ -170,7 +170,9 @@ void main() {
             barrier();
             if(h==0) store(s,even); else store(s,odd);
             barrier();
-            if(s+1<stages) { if(h==0) fetch(s+1,odd); else fetch(s+1,even); }
+            // Unconditional (the last stage fetches itself again): around a
+            // branch the compiler waits for the loads at the join.
+            if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
             [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
                 MAT(int8_t,gl_MatrixUseB) xb[4];
                 [[unroll]] for(uint c=0;c<4;c++)
