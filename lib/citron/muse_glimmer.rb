@@ -63,6 +63,22 @@ module Citron
       end
     end
 
+    # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
+    # without barriers between them, so that the small K and V products
+    # share the GPU with the others.
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
+    def build_prompt_schedule
+      super
+      return if ENV['CITRON_JOIN_ALL'] == '1'
+      @prompt_dispatches.each_cons(2) do |a, b|
+        next unless [a, b].all? { |op| PROMPT_PROJECTIONS.include?(@prompt_kernels.key(op[0])&.first) }
+        pa, pb = a[1].unpack('L16'), b[1].unpack('L16')
+        next unless pa[0, 2] == pb[0, 2] && pa[2] != pb[2] && pa[6].zero? && pb[6].zero?
+        next if [pb[0], pb[1], pb[6], pb[7]].include?(pa[2])
+        a[4] = true
+      end
+    end
+
     def meta(key) = @model.metadata.fetch("muse-glimmer.#{key}")
     def input_width = @emb
     def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY]] : []
@@ -95,7 +111,7 @@ module Citron
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
+    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -134,7 +150,10 @@ module Citron
              first == TILES.fetch('Q4_K').first && [0, first].include?(second)
         return super
       end
-      matrix = prompt_kernel('qwen4_backbone_wmma', [first, 0])
+      # int8 matrix products of the 4-bit codes and per-token activations
+      # (CITRON_MUSE_BACKBONE=1 selects the FP16 kernel for comparison).
+      shader = ENV['CITRON_MUSE_BACKBONE'] || (args[3] % 256).nonzero? ? 'qwen4_backbone_wmma' : 'muse_matrix_int8'
+      matrix = prompt_kernel(shader, [first, 0])
       if second.zero?
         @prompt_dispatches << [matrix, args.pack('L16'), rows/128, @batch/128]
         return

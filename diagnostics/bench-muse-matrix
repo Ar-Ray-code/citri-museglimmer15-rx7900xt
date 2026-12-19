@@ -1,0 +1,54 @@
+#!/usr/bin/env ruby
+# Time one Muse Glimmer prefill projection for a 512-token batch: a real
+# Q4_K weight tensor from MODEL in the compact tile layout, and random
+# int8 activations with one scale per token in Q8 blocks. Prints the median
+# time per dispatch of 21 runs (20 dispatches each) after five warm-ups and
+# the int8 operation rate (two per weight per token).
+require_relative '../lib/citron/compute'
+require_relative '../lib/citron/gguf'
+require_relative '../lib/citron/weights'
+abort "usage: #{$0} MODEL.gguf [TENSOR [SHADER]]" if ARGV.empty?
+vk = Citron::Compute
+model = Citron::GGUF.new(ARGV[0])
+tensor = model.tensors.fetch(ARGV.fetch(1, 'blk.0.ffn_gate.weight'))
+shader = File.expand_path("../build/#{ARGV.fetch(2, 'muse_matrix_int8')}.spv", __dir__)
+cols, rows = tensor.dims
+batch = 512
+blocks = cols/32
+tables = File.binread(File.expand_path('../build/iq-tables.bin', __dir__))
+layout = {}
+words = 0
+{ weights: (Citron::Weights.row_size(tensor)*rows+3)/4, qx: batch*blocks*10, out: batch*rows, tables: tables.bytesize/4 }.each do |name, n|
+  layout[name] = words
+  words += (n+15)/16*16
+end
+vk.open(words*4, shader) do |ctx, arena|
+  puts vk.device_name(ctx).to_s
+  File.open(model.path, 'rb') { |io| Citron::Weights.load(io, tensor, arena+layout[:weights]*4, false, tile_words: :compact) }
+  rng = Random.new(5)
+  qx = (0...batch).map do |t|
+    scale = [rng.rand(0.001..0.01)].pack('e')
+    (0...blocks).map do
+      codes = Array.new(32) { rng.rand(-127..127) }
+      scale + codes.pack('c*') + [codes.sum].pack('l<')
+    end.join
+  end.join
+  arena[layout[:qx]*4, qx.bytesize] = qx
+  arena[layout[:tables]*4, tables.bytesize] = tables
+  vk.check(vk.upload(ctx))
+  code = File.binread(shader)
+  format = 32 + Citron::GGUF::TYPES.index(tensor.type)
+  vk.check(vk.add_wave32_variant(ctx, code, code.bytesize, 2, [format, 0].pack('L2')))
+  params = [0, layout[:qx], layout[:out], cols, layout[:weights], 0, 0, 0, layout[:tables], rows].fill(0, 10...16).pack('L16')
+  REPEATS = Integer(ENV.fetch('REPEATS', 20))
+  REPEATS.times { vk.record_grid(ctx, 1, params, rows/128, batch/128, 1) }
+  vk.check(vk.finish(ctx))
+  times = 26.times.map do
+    t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    vk.check(vk.run_chain([ctx], 1, 0))
+    (Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)/REPEATS
+  end.drop(5).sort
+  median = times[times.size/2]
+  puts '%s %s %dx%d: %.3f ms (quartiles %.3f, %.3f), %.1f T int8 ops/s' %
+    [File.basename(shader, '.spv'), tensor.name, cols, rows, median*1000, times[times.size/4]*1000, times[3*times.size/4]*1000, 2.0*cols*rows*batch/median/1e12]
+end

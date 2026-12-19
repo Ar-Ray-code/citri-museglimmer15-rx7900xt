@@ -143,7 +143,10 @@ build/muse_selector.spv: shaders/muse_selector.comp | build
 build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -DWAVES=4 -O $< -o $@
 
-all: build/muse_prompt_attention_full.spv
+all: build/muse_prompt_attention_full.spv build/muse_matrix_int8.spv
+
+build/muse_matrix_int8.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -DFULL_CACHE -O $< -o $@
