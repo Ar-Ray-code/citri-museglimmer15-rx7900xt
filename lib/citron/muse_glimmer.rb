@@ -70,13 +70,14 @@ module Citron
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
       @peak_of = {}
       @unjoined_ops = @dispatches.select { |kernel, _, _, unjoined| kernel == 0 && unjoined }.to_h { |_, _, a| [a.object_id, true] }
       super
+      specialize_prompt_ops
       return if ENV['CITRON_JOIN_ALL'] == '1'
       @prompt_dispatches.each_cons(2) do |a, b|
         next unless [a, b].all? { |op| PROMPT_PROJECTIONS.include?(@prompt_kernels.key(op[0])&.first) }
@@ -84,6 +85,22 @@ module Citron
         next unless pa[0, 2] == pb[0, 2] && pa[2] != pb[2] && pa[6].zero? && pb[6].zero?
         next if [pb[0], pb[1], pb[6], pb[7]].include?(pa[2])
         a[4] = true
+      end
+    end
+
+    # Each generic op runs in a pipeline of its own (decode_muse_prompt with
+    # FIXED_OP), whose code is that op's alone: the first workgroups after a
+    # weight stream fetch it from memory (CITRON_MUSE_FIXED_OPS=0 keeps one
+    # pipeline for all).
+    def specialize_prompt_ops
+      return if ENV['CITRON_MUSE_FIXED_OPS'] == '0'
+      generic = @prompt_kernels[['decode_muse_prompt', nil, nil]]
+      return unless generic
+      @prompt_dispatches.each do |op|
+        next unless op[0] == generic
+        start = op[1].unpack1('L')
+        code = @shared_opcodes&.[](start) || @prompt_params.unpack1('L', offset: (start - @prompt_base/16)*64)
+        op[0] = prompt_kernel('decode_muse_prompt', [code + 1, 0])
       end
     end
 
@@ -224,15 +241,7 @@ module Citron
       if second.zero?
         params[10] = @peak_of.fetch(args[1], 0)
         if rows_kernel
-          # Projections of one input (the query, key, value and gate rows)
-          # run without barriers between them, so that each one's ramp and
-          # tail overlap the next one's weight stream.
-          sequence = prompt_operations
-          at = sequence.index { |op| op[2].equal?(args) }
-          following = at && sequence[at+1]
-          independent = following && following[0].is_a?(Integer) && following[0] >= KERNELS.size &&
-            following[2][1] == args[1] && following[2][3] == args[3] && following[2][1] != args[2] && params[10].zero?
-          @prompt_dispatches << [prompt_kernel(rows_kernel, [first, 0]), params.pack('L16'), rows/8, 1, independent || nil]
+          @prompt_dispatches << [prompt_kernel(rows_kernel, [first, 0]), params.pack('L16'), rows/8, 1]
           return
         end
         @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, 0]), params.pack('L16'), rows/16, 1]

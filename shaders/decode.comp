@@ -49,6 +49,14 @@ void select_token() {
 #else
 layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; } p;
 #endif
+#if defined(MUSE) && defined(PROMPT)
+// A pipeline specialized for one op (FIXED_OP-1) holds only that op's code,
+// which is what the first workgroups after a weight stream fetch from memory.
+layout(constant_id=0) const uint FIXED_OP=0;
+#define OPCODE (FIXED_OP!=0 ? FIXED_OP-1 : p.op)
+#else
+#define OPCODE p.op
+#endif
 shared float scratch[64];
 uint lane = gl_LocalInvocationID.x;
 uint row = gl_WorkGroupID.x;
@@ -137,7 +145,7 @@ void delta() {
     uint q=p.a+(head%kh)*width, key=q+kh*width;
     float qscale,kscale,decay,beta;
 #ifdef QWEN4
-    if(p.op==34) {
+    if(OPCODE==34) {
         qscale=readf(p.h+4*head);
         kscale=readf(p.h+4*head+1);
         decay=readf(p.h+4*head+2);
@@ -355,7 +363,7 @@ void attention_long() {
     if(lane<16) {
         acc=scratch[lane]+scratch[16+lane]+scratch[32+lane]+scratch[48+lane];
         denom=denominators[0]+denominators[1]+denominators[2]+denominators[3];
-        if(p.op==15) {
+        if(OPCODE==15) {
             uint dst=p.c+(head*p.i+p.j)*stride;
             put(dst+channel,acc);
             if(channel==0) { put(dst+dim,mx); put(dst+dim+1,denom); }
@@ -641,7 +649,7 @@ void execute_token() {
     if(p.op==8 && p.d==256 && p.e==8 && gl_SubgroupSize>=32) { route_qwen4(); return; }
     if(p.op>=21) { qwen4_op(); return; }
 #endif
-    switch(p.op) {
+    switch(OPCODE) {
     case 0: norm(); break;
     case 1: convolution(); break;
     case 2: delta(); break;
