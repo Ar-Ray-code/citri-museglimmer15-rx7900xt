@@ -5,13 +5,14 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 // Decode attention for eight query heads that share one K/V head, over
-// `chunks` 32-position chunks. Each K/V value is dequantized once for all
-// eight heads. The online softmax writes the same partials as
-// attention_tile: per query head and tile, the weighted values, maximum
-// score and factor sum.
+// `chunks` 32-position chunks. Each K/V value is read once for all eight
+// heads, eight channels at a time, a chunk ahead of its use. The online
+// softmax writes the same partials as attention_tile: per query head and
+// tile, the weighted values, maximum score and factor sum.
 layout(local_size_x=256) in;
 layout(binding=0, std430) buffer Arena { uint w[]; };
 layout(binding=0, std430) readonly buffer HalfArena { float16_t halves[]; };
+layout(binding=0, std430) readonly buffer QuadArena { uvec4 quads[]; };
 // ring: slots in a sliding-window cache (0 for a full cache); window: positions each query sees.
 #ifdef PROMPT
 struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,chunks,ring,window; uint pad[4]; };
@@ -27,27 +28,9 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat
 shared float queries[HEADS*DIM];
 shared float scores[HEADS][32];
 shared float running_max[HEADS], running_sum[HEADS], rescale[HEADS];
-// Full caches: position groups' weighted values, added at the end of the
-// tile two groups at a time.
+// Position groups' weighted values, added at the end of the tile two groups
+// at a time.
 shared float reduced[2][HEADS][DIM];
-
-// Sliding-window caches (ring != 0) hold FP16 keys key-major and values in
-// blocks of 16 slots, channel-major within a block; full caches hold 4-bit
-// groups of 32: an FP16 scale and offset, then eight codes per word.
-float quarter(uint base,uint at) {
-    uint block=base+(at/32)*5;
-    vec2 factors=unpackHalf2x16(w[block]);
-    return (float((w[block+1+(at%32)/8]>>(4*(at%8)))&15u)+factors.y)*factors.x;
-}
-float cached_key(uint slot,uint kvhead,uint channel) {
-    uint at=(slot*p.kvheads+kvhead)*DIM+channel;
-    if(p.ring!=0) return float(halves[2*p.k+at]);
-    return quarter(p.k,at);
-}
-float cached_value(uint slot,uint kvhead,uint channel) {
-    if(p.ring!=0) return float(halves[2*p.v+(((slot/16)*p.kvheads+kvhead)*DIM+channel)*16+slot%16]);
-    return quarter(p.v,(slot*p.kvheads+kvhead)*DIM+channel);
-}
 
 // Full caches: a slot's 4-bit K or V for one K/V head is 4 groups of
 // five words. Code word j (0..15) holds channels 8j..8j+7: group j/4, word
@@ -61,24 +44,44 @@ void dequantize_word(uint factor_word,uint word,out float x[8]) {
 // four value positions, each a factor word and a code word. All load at
 // once, a chunk ahead, so that each chunk does not wait for memory behind
 // its barriers.
-struct ChunkWords { uvec2 k[2]; uvec2 v[4]; };
+// Sliding-window rings hold FP16: a key's eight channels are one 16-byte
+// load (ring caches are 16-byte aligned), and a value's eight channels,
+// sixteen slots apart in the blocked layout, are eight 2-byte loads packed
+// into four words. Full caches use the first two words: factor and codes.
+struct ChunkWords { uvec4 k[2]; uvec4 v[4]; };
 void load_chunk(uint base,uint kvhead,uint lane,uint top,out ChunkWords d) {
     uint j=lane%16, slots_group=lane/32;
     [[unroll]] for(uint pass=0;pass<2;pass++) {
-        uint slot=min(base+16*pass+lane/16,top), at=group_at(p.k,slot,kvhead,j);
-        d.k[pass]=uvec2(w[at],w[at+1+j%4]);
+        uint slot=min(base+16*pass+lane/16,top);
+        if(p.ring!=0) d.k[pass]=quads[p.k/4+(slot*p.kvheads+kvhead)*(DIM/8)+j];
+        else {
+            uint at=group_at(p.k,slot,kvhead,j);
+            d.k[pass]=uvec4(w[at],w[at+1+j%4],0,0);
+        }
     }
     [[unroll]] for(uint i=0;i<4;i++) {
-        uint slot=min(base+4*slots_group+i,top), at=group_at(p.v,slot,kvhead,j);
-        d.v[i]=uvec2(w[at],w[at+1+j%4]);
+        uint slot=min(base+4*slots_group+i,top);
+        if(p.ring!=0) {
+            uint at=2*p.v+(((slot/16)*p.kvheads+kvhead)*DIM+8*j)*16+slot%16;
+            [[unroll]] for(uint n=0;n<4;n++) d.v[i][n]=packFloat2x16(f16vec2(halves[at+32*n],halves[at+32*n+16]));
+        } else {
+            uint at=group_at(p.v,slot,kvhead,j);
+            d.v[i]=uvec4(w[at],w[at+1+j%4],0,0);
+        }
     }
 }
+// Eight channels from a chunk's words.
+void chunk_values(uvec4 words,out float x[8]) {
+    if(p.ring!=0) {
+        [[unroll]] for(uint n=0;n<4;n++) { vec2 h=unpackHalf2x16(words[n]); x[2*n]=h.x; x[2*n+1]=h.y; }
+    } else dequantize_word(words.x,words.y,x);
+}
 
-// A full cache's tile: sixteen-lane clusters score one position each from
-// whole code words; for the values, lane l owns code word l%16 (eight
+// A tile: sixteen-lane clusters score one position each from a lane's eight
+// channels of it; for the values, lane l owns code word l%16 (eight
 // channels) for heads 4((l/16)%2)..+3 and a quarter of each chunk's
 // positions (group l/32), and the eight groups add up at the end.
-void full_tile(uint kvhead,uint lane,uint top,uint first,out float out_acc[4]) {
+void tile_values(uint kvhead,uint lane,uint last,uint top,uint first,out float out_acc[4]) {
     uint j=lane%16, half_heads=4*((lane/16)%2), slots_group=lane/32;
     float acc[4][8];
     [[unroll]] for(uint h=0;h<4;h++) [[unroll]] for(uint n=0;n<8;n++) acc[h][n]=0;
@@ -95,9 +98,9 @@ void full_tile(uint kvhead,uint lane,uint top,uint first,out float out_acc[4]) {
         load_chunk(c+1<chunks ? base+32 : base,kvhead,lane,top,next);
         [[unroll]] for(uint pass=0;pass<2;pass++) {
             uint slot=base+16*pass+lane/16;
-            bool visible=slot<=top;
+            bool visible=slot<=top && (p.ring==0 || (last-slot)%p.ring<p.window);
             float key[8], dots[HEADS];
-            dequantize_word(current.k[pass].x,current.k[pass].y,key);
+            chunk_values(current.k[pass],key);
             [[unroll]] for(uint h=0;h<HEADS;h++) {
                 dots[h]=0;
                 [[unroll]] for(uint n=0;n<8;n++) dots[h]+=key[n]*query[h][n];
@@ -130,7 +133,7 @@ void full_tile(uint kvhead,uint lane,uint top,uint first,out float out_acc[4]) {
         [[unroll]] for(uint i=0;i<4;i++) {
             // Positions past the last score zero.
             float value[8];
-            dequantize_word(current.v[i].x,current.v[i].y,value);
+            chunk_values(current.v[i],value);
             [[unroll]] for(uint hh=0;hh<4;hh++) {
                 float f=scores[half_heads+hh][4*slots_group+i];
                 [[unroll]] for(uint n=0;n<8;n++) acc[hh][n]+=f*value[n];
@@ -159,60 +162,11 @@ void execute_token() {
     if(first>top) return;
     for(uint i=lane;i<HEADS*DIM;i+=256) queries[i]=uintBitsToFloat(w[p.q+group*HEADS*DIM+i]);
     if(lane<HEADS) { running_max[lane]=-1.0/0.0; running_sum[lane]=0; }
-    // Value accumulation: lane owns one channel for four query heads.
+    barrier();
+    // Lane l ends with channel l%128 of heads 4(l/128)..+3.
     uint channel=lane%DIM, heads=4*(lane/DIM);
     float acc[4];
-    for(uint j=0;j<4;j++) acc[j]=0;
-    float scale=inversesqrt(float(DIM));
-    barrier();
-    if(p.ring==0) full_tile(kvhead,lane,top,first,acc);
-    else for(uint c=0;c<p.chunks;c++) {
-        uint base=first+32*c;
-        if(base>top) break;
-        // Sixteen-lane clusters each score one position for all heads.
-        for(uint pass=0;pass<2;pass++) {
-            uint slot=base+16*pass+lane/16;
-            bool visible=slot<=top && (p.ring==0 || (last-slot)%p.ring<p.window);
-            float dots[HEADS];
-            for(uint h=0;h<HEADS;h++) dots[h]=0;
-            if(visible) {
-                for(uint i=lane%16;i<DIM;i+=16) {
-                    float key=cached_key(slot,kvhead,i);
-                    for(uint h=0;h<HEADS;h++) dots[h]+=key*queries[h*DIM+i];
-                }
-            }
-            for(uint h=0;h<HEADS;h++) {
-                float s=subgroupClusteredAdd(dots[h],16);
-                if(lane%16==0) scores[h][16*pass+lane/16]=visible ? s*scale : -1.0/0.0;
-            }
-        }
-        barrier();
-        // Thirty-two-lane clusters each update one head's running softmax.
-        uint h=lane/32, part=lane%32;
-        float a=scores[h][part];
-        float previous=running_max[h];
-        float next=max(previous,subgroupClusteredMax(a,32));
-        float fa=a==-1.0/0.0 ? 0.0 : exp(a-next);
-        float total=subgroupClusteredAdd(fa,32);
-        barrier();
-        scores[h][part]=fa;
-        if(part==0) {
-            float r=previous==-1.0/0.0 ? 0.0 : exp(previous-next);
-            rescale[h]=r;
-            running_sum[h]=running_sum[h]*r+total;
-            running_max[h]=next;
-        }
-        barrier();
-        for(uint j=0;j<4;j++) acc[j]*=rescale[heads+j];
-        uint count=min(32,top-base+1);
-        for(uint i=0;i<count;i++) {
-            uint slot=base+i;
-            if(p.ring!=0 && (last-slot)%p.ring>=p.window) continue;
-            float value=cached_value(slot,kvhead,channel);
-            for(uint j=0;j<4;j++) acc[j]+=scores[heads+j][i]*value;
-        }
-        barrier();
-    }
+    tile_values(kvhead,lane,last,top,first,acc);
     for(uint j=0;j<4;j++) {
         uint head=group*HEADS+heads+j;
         uint at=p.partial+(head*p.tiles+tile)*(DIM+2);
