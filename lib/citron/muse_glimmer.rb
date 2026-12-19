@@ -368,7 +368,9 @@ module Citron
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
           params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0]
-          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, heads_total/prompt_attention_waves], (count+15)/16]
+          # Up to eight tokens, a short kernel's wave covers two query heads.
+          head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
+          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
           # Op 31 merges a head's few splits in one workgroup. Short batches
           # (verification, the drafter) split 16 ways and keep op 13.
           if collect[0] == 13 && @batch > 16

@@ -124,8 +124,17 @@ void copy_ring(uint slot0,uint kvhead) {
 
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
-    uint split=gl_WorkGroupID.x, token0=p.first+gl_WorkGroupID.y*16;
-    uint head=gl_WorkGroupID.z*WAVES+wave, kvhead=(gl_WorkGroupID.z*WAVES)/(p.heads/p.kvheads);
+#ifdef REGISTER_QUERIES
+    // Batches of up to eight tokens (verification windows): a wave's sixteen
+    // columns are two query heads of eight tokens each, so that no column
+    // repeats a token; the workgroup covers twice the heads.
+    uint span=p.batch<=8 ? 8u : 16u, pair=16u/span;
+#else
+    const uint span=16u, pair=1u;
+#endif
+    uint column=lane%16, column_token=column%span;
+    uint split=gl_WorkGroupID.x, token0=p.first+gl_WorkGroupID.y*span;
+    uint head=(gl_WorkGroupID.z*WAVES+wave)*pair+column/span, kvhead=(gl_WorkGroupID.z*WAVES*pair)/(p.heads/p.kvheads);
     // The batch writes its keys before attention, so the highest written
     // position is the batch's last.
     last=w[p.pos+p.batch-1];
@@ -133,7 +142,7 @@ void main() {
     last_ring_slot=p.ring==0 ? last : last%p.ring;
     wrap_base=last-last_ring_slot;
     uint top=0,bottom=0xffffffffu;
-    for(uint r=0;r<16;r++) { uint at=w[p.pos+min(token0+r,p.batch-1)]; top=max(top,at); bottom=min(bottom,at); }
+    for(uint r=0;r<span;r++) { uint at=w[p.pos+min(token0+r,p.batch-1)]; top=max(top,at); bottom=min(bottom,at); }
     // split 0: divide the written slots evenly among the splits, in whole
     // chunks, as op 13 does when it merges them.
     uint size=p.split!=0 ? p.split : ((last_slot+p.splits)/p.splits+KEYS-1)/KEYS*KEYS;
@@ -164,7 +173,7 @@ void main() {
     // registers, without barriers. B element e of lane l is channel 16d+e
     // of token l%16 (more registers than prompt batches can spare).
     {
-        uint token=min(token0+lane%16,p.batch-1), at=p.q+(token*p.heads+head)*DIM;
+        uint token=min(token0+column_token,p.batch-1), at=p.q+(token*p.heads+head)*DIM;
         [[unroll]] for(uint d=0;d<8;d++) {
             float x[16];
             [[unroll]] for(uint e=0;e<16;e++) x[e]=uintBitsToFloat(w[at+16*d+e]);
@@ -198,7 +207,7 @@ void main() {
 #endif
 
     // This lane's token, and its half of each 16-key tile.
-    uint token_pos=w[p.pos+min(token0+lane%16,p.batch-1)], half_row=lane/16;
+    uint token_pos=w[p.pos+min(token0+column_token,p.batch-1)], half_row=lane/16;
     float scale=inversesqrt(float(DIM));
     float mx=-1.0/0.0, sum=0;
     MAT(float,gl_MatrixUseAccumulator) acc[8];
@@ -282,7 +291,7 @@ void main() {
     }
     // Accumulator element i of tile d is channel 16d+2i+half_row.
     uint stride=p.heads*p.splits*(DIM+2);
-    uint dst=p.partial+(token0+lane%16-p.first)*stride+(head*p.splits+split)*(DIM+2);
+    uint dst=p.partial+(token0+column_token-p.first)*stride+(head*p.splits+split)*(DIM+2);
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
     [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++)
         values[dst+16*d+2*i+half_row]=acc[d][i]+poison;

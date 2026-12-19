@@ -13,7 +13,10 @@ start = Integer(ARGV.fetch(0, 10_000))
 shader = File.expand_path("../build/#{ARGV.fetch(1, 'muse_prompt_attention')}.spv", __dir__)
 waves = Integer(ARGV.fetch(2, 8))
 splits = Integer(ARGV.fetch(3, 1))
-batch, heads, kvheads, dim, ring, window = 512, 32, 2, 128, 2560, 2048
+# BATCH=N times N tokens (verification windows: the _short builds, with
+# SPLITS splits of the ring).
+batch = Integer(ENV.fetch('BATCH', 512))
+heads, kvheads, dim, ring, window = 32, 2, 128, 2560, 2048
 full = ENV['FULL'] == '1'
 if full
   slots, split = start+batch, 8192
@@ -53,7 +56,7 @@ vk.open(words*4, shader) do |ctx, arena|
              [layout[:q], layout[:k], layout[:v], layout[:partial], layout[:pos], heads, kvheads, splits, (ring+splits-1)/splits, ring, window, 0, batch, 0, 0, 0].pack('L16')
            end
   REPEATS = 20
-  REPEATS.times { vk.record_grid(ctx, 1, params, splits, batch/16, heads/waves) }
+  REPEATS.times { vk.record_grid(ctx, 1, params, splits, (batch+15)/16, heads/waves) }
   vk.check(vk.finish(ctx))
   times = 26.times.map do
     t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
