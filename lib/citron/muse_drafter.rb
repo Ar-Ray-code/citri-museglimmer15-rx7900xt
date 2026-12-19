@@ -196,7 +196,7 @@ module Citron
 
     # Top-16 candidates of the proposal rows that verification can take
     # (block rows 1 to 7) and their transition scores. The output head
-    # projects block rows 1 to 8 in one eight-row pass.
+    # projects block rows 1 to 8 in one pass.
     def lattice(x)
       @layer = nil
       y = input_norm(x, nil, 'output_norm').last
@@ -205,8 +205,9 @@ module Citron
       offset, t, = weight('output.weight')
       cols, = t.dims
       logits = reserve(8*@vocab)
-      params = [y+10*cols/32, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab]
-      direct_variant('tile_prompt', [projection_format(t), 0], params, @vocab/4, 1)
+      # muse_verify_int8 reads the 756 MB head once for the eight rows.
+      params = [0, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, 8]
+      direct_variant('muse_verify_int8', [projection_format(t), 0], params, @vocab/16, 1)
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
       rows = PROPOSALS
       lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
