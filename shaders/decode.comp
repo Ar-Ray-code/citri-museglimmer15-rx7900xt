@@ -345,6 +345,33 @@ void attention_long() {
         }
     }
 }
+#ifdef MUSE
+// Op 13's merge for prompt batches, which have few splits: one workgroup
+// per head covers all channels without barriers. Arguments as op 13.
+void merge_head() {
+    uint dim=p.d, head=row, pos=w[p.e];
+    if(pos<p.h) return;
+    uint size=p.g==0 ? 16 : p.g;
+    if(p.k!=0) {
+        uint slots=(p.m==0 ? w[p.l] : min(w[p.l],p.m-1))+1;
+        size=((slots+p.f-1)/p.f+31)/32*32;
+    }
+    uint count=min(p.f,(pos-p.h)/size+1), stride=dim+2;
+    uint base=p.a+head*p.f*stride;
+    float mx=-1.0/0.0;
+    for(uint i=0;i<count;i++) mx=max(mx,readf(base+i*stride+dim));
+    float denom=0;
+    for(uint i=0;i<count;i++) denom+=exp(readf(base+i*stride+dim)-mx)*readf(base+i*stride+dim+1);
+    for(uint channel=lane;channel<dim;channel+=64) {
+        float acc=0;
+        for(uint i=0;i<count;i++) {
+            uint at=base+i*stride;
+            acc+=exp(readf(at+dim)-mx)*readf(at+channel);
+        }
+        put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
+    }
+}
+#endif
 // One token, 256 router logits and eight selected experts. Break ties by
 // ascending expert ID. Normalizing the selected logits cancels the full
 // softmax denominator.
@@ -590,6 +617,7 @@ void execute_token() {
     case 26: quant_stats(); break;
     case 27: quantize_token(); break;
     case 30: quant_scale(); break;
+    case 31: merge_head(); break;
     case 28: cache_bf16(); break;
     case 29: cache_q4(); break;
     case 32: top_candidates(); break;

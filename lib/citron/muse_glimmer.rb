@@ -126,7 +126,7 @@ module Citron
     # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
     # Op 10 reads the residual, the weighted branch and the branch's RMS
     # factor; the head ops read and write their own rows.
-    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 30 => [1,2],
+    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5],
                     28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
@@ -265,7 +265,13 @@ module Citron
           count = [slots, @batch-first].min
           params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0]
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, heads_total/prompt_attention_waves], (count+15)/16]
-          prompt_op(0, heads, collect, first, count)
+          # Op 31 merges a head's few splits in one workgroup. Short batches
+          # (verification, the drafter) split 16 ways and keep op 13.
+          if collect[0] == 13 && @batch > 16
+            prompt_op(0, heads_total, [31, *collect.drop(1)], first, count)
+          else
+            prompt_op(0, heads, collect, first, count)
+          end
         end
         return
       end
