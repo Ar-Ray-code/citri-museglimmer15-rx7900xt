@@ -45,7 +45,7 @@ module Citron
     def input_width = @emb
     def extra_inputs = []
     def decode_shader = 'decode_muse'
-    def attention_shader = 'attention_tile_muse'
+    def attention_shader = 'muse_attention'
     def prepare_shader = 'prepare_muse'
     def tile_formats = TILES
     def variant_loader(shader) = shader == 'tile_matvec' ? :add_wave32_variant : super
@@ -130,7 +130,7 @@ module Citron
 
     def attention(x)
       dim, heads, kvheads = %w[key_length head_count head_count_kv].map { |k| meta("attention.#{k}") }
-      raise 'unsupported attention head width' unless dim <= 256 && dim % 32 == 0 && meta('attention.value_length') == dim
+      raise 'unsupported attention geometry' unless dim == 128 && meta('attention.value_length') == dim && heads % kvheads == 0 && (heads/kvheads) % 8 == 0
       q = matrix('attn_q', x)
       k = matrix('attn_k', x)
       v = matrix('attn_v', x)
@@ -151,19 +151,20 @@ module Citron
       end
       @dispatches[-2][3] = true
       kc = write_attention_cache(krot, blocks, ring)
-      tiles = ((sliding ? ring : @capacity) + 15) / 16
+      # Longer caches give each workgroup more 32-position chunks, which keeps
+      # the merge short while about 96 tiles per group of eight query heads
+      # stay busy.
+      positions = sliding ? ring : @capacity
+      chunks = ((positions + 31) / 32 / 96.0).ceil.clamp(1, 8)
+      tiles = (positions + 32*chunks - 1) / (32*chunks)
       stride = heads * tiles * (dim + 2)
       # Layers run in order, so a group's layers share one workspace per size.
       partial = (@attention_workspaces ||= {})[stride] ||= attention_workspace(stride, 1)
       @strides[partial] = stride
       @partial_slots[partial] = 1
       out = alloc(dim * heads)
-      record(1, [tiles, heads], qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles, 0, ring, window)
-      if tiles >= 64
-        record(0, heads * (dim/16), 13, partial, gate, out, dim, @position, tiles)
-      else
-        record(0, heads, 7, partial, gate, out, dim, @position, tiles)
-      end
+      record(1, [tiles, heads/8], qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles, chunks, ring, window)
+      record(0, heads * (dim/16), 13, partial, gate, out, dim, @position, tiles, 32*chunks)
       matrix('attn_output', out)
     end
   end

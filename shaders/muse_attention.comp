@@ -1,0 +1,94 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Decode attention for eight query heads that share one K/V head, over
+// `chunks` 32-position chunks. Each K/V value is dequantized once for all
+// eight heads. The online softmax writes the same partials as
+// attention_tile: per query head and tile, the weighted values, maximum
+// score and factor sum.
+layout(local_size_x=256) in;
+layout(binding=0, std430) buffer Arena { uint w[]; };
+// ring: slots in a sliding-window cache (0 for a full cache); window: positions each query sees.
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,chunks,ring,window; } p;
+#define DIM 128
+#define HEADS 8
+shared float queries[HEADS*DIM];
+shared float scores[HEADS][32];
+shared float running_max[HEADS], running_sum[HEADS], rescale[HEADS];
+
+float cached(uint base,uint at) {
+    uint block=base+(at/32)*9;
+    return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
+}
+
+void main() {
+    uint tile=gl_WorkGroupID.x, group=gl_WorkGroupID.z, kvhead=group*HEADS/p.repeat_heads, lane=gl_LocalInvocationID.x;
+    uint last=w[p.pos], top=p.ring==0 ? last : min(last,p.ring-1);
+    uint first=tile*p.chunks*32;
+    if(first>top) return;
+    for(uint i=lane;i<HEADS*DIM;i+=256) queries[i]=uintBitsToFloat(w[p.q+group*HEADS*DIM+i]);
+    if(lane<HEADS) { running_max[lane]=-1.0/0.0; running_sum[lane]=0; }
+    // Value accumulation: lane owns one channel for four query heads.
+    uint channel=lane%DIM, heads=4*(lane/DIM);
+    float acc[4];
+    for(uint j=0;j<4;j++) acc[j]=0;
+    float scale=inversesqrt(float(DIM));
+    barrier();
+    for(uint c=0;c<p.chunks;c++) {
+        uint base=first+32*c;
+        if(base>top) break;
+        // Sixteen-lane clusters each score one position for all heads.
+        for(uint pass=0;pass<2;pass++) {
+            uint slot=base+16*pass+lane/16;
+            bool visible=slot<=top && (p.ring==0 || (last-slot)%p.ring<p.window);
+            float dots[HEADS];
+            for(uint h=0;h<HEADS;h++) dots[h]=0;
+            if(visible) {
+                uint key_at=(slot*p.kvheads+kvhead)*DIM;
+                for(uint i=lane%16;i<DIM;i+=16) {
+                    float key=cached(p.k,key_at+i);
+                    for(uint h=0;h<HEADS;h++) dots[h]+=key*queries[h*DIM+i];
+                }
+            }
+            for(uint h=0;h<HEADS;h++) {
+                float s=subgroupClusteredAdd(dots[h],16);
+                if(lane%16==0) scores[h][16*pass+lane/16]=visible ? s*scale : -1.0/0.0;
+            }
+        }
+        barrier();
+        // Thirty-two-lane clusters each update one head's running softmax.
+        uint h=lane/32, part=lane%32;
+        float a=scores[h][part];
+        float previous=running_max[h];
+        float next=max(previous,subgroupClusteredMax(a,32));
+        float fa=a==-1.0/0.0 ? 0.0 : exp(a-next);
+        float total=subgroupClusteredAdd(fa,32);
+        barrier();
+        scores[h][part]=fa;
+        if(part==0) {
+            float r=previous==-1.0/0.0 ? 0.0 : exp(previous-next);
+            rescale[h]=r;
+            running_sum[h]=running_sum[h]*r+total;
+            running_max[h]=next;
+        }
+        barrier();
+        for(uint j=0;j<4;j++) acc[j]*=rescale[heads+j];
+        uint count=min(32,top-base+1);
+        for(uint i=0;i<count;i++) {
+            uint slot=base+i;
+            if(p.ring!=0 && (last-slot)%p.ring>=p.window) continue;
+            float value=cached(p.v,(slot*p.kvheads+kvhead)*DIM+channel);
+            for(uint j=0;j<4;j++) acc[j]+=scores[heads+j][i]*value;
+        }
+        barrier();
+    }
+    for(uint j=0;j<4;j++) {
+        uint head=group*HEADS+heads+j;
+        uint at=p.partial+(head*p.tiles+tile)*(DIM+2);
+        w[at+channel]=floatBitsToUint(acc[j]);
+        if(channel==0) {
+            w[at+DIM]=floatBitsToUint(running_max[heads+j]);
+            w[at+DIM+1]=floatBitsToUint(running_sum[heads+j]);
+        }
+    }
+}
