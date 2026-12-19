@@ -40,7 +40,43 @@ module Citron
 
     def lattice_bytes = PROPOSALS*LATTICE_WORDS*4
 
+    # The mode that only injects committed rows (a backlog's runs before
+    # the last): fc, the encoder norm and each layer's K/V, without the
+    # block's forecast.
+    INJECT_MODE = 2
+
     private
+
+    # Prompt schedules: the full one, and the injection's ops alone.
+    def build_prompt_schedule
+      super
+      main = [@prompt_base, @prompt_params, @prompt_dispatches]
+      @inject_only = true
+      super
+      @inject_schedule = [@prompt_base, @prompt_params, @prompt_dispatches]
+      @inject_only = false
+      @prompt_base, @prompt_params, @prompt_dispatches = main
+    end
+
+    def prompt_operations
+      ops = super
+      return ops unless @inject_only
+      last = ops.index { |op| op.equal?(@inject_last) } or raise 'injection ops were rewritten'
+      ops.first(last+1)
+    end
+
+    def relocate_extra_schedules(resolve)
+      super
+      @inject_schedule[1] = @inject_schedule[1].unpack('L*').map(&resolve).pack('L*')
+      @inject_schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+    end
+
+    def record_extra_schedules(ctx, previous, readback)
+      super
+      Compute.check(Compute.begin_extra(ctx, INJECT_MODE-2))
+      record_prompt_rows(ctx, previous, @batch, @inject_schedule.last)
+      Compute.check(Compute.finish(ctx))
+    end
 
     def meta(key) = @model.metadata.fetch("dflash.#{key}")
     def extra_inputs = [[@features, LAYERS*@emb], [@inject_position, 1], [@anchor, 1]]
@@ -64,6 +100,8 @@ module Citron
 
     def upload_extra_parameters(arena)
       super
+      base, params, = @inject_schedule
+      arena[base*4, params.bytesize] = params
       offset, t, = @head
       File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
       File.open(@model.path, 'rb') do |io|
@@ -110,6 +148,7 @@ module Citron
         @layer = layer
         write_kv(layer, matrix('attn_k', g), matrix('attn_v', g), @inject_position)
       end
+      @inject_last = @dispatches.last
     end
 
     def convolution(x, dynamic, side, residual = 0)

@@ -5,8 +5,8 @@ require_relative 'dflash2'
 
 module Citron
   # Runs the Muse Glimmer drafter: each forecast first injects up to sixteen
-  # staged rows of committed target features, so a backlog takes several
-  # runs. Features travel through the host.
+  # staged rows of committed target features. A backlog's earlier chunks run
+  # the injection alone. Features travel through the host.
   class MuseDraft
     def self.open(draft, target, capacity, gpu_index: nil)
       graph = MuseDrafter.new(draft, target, capacity)
@@ -41,8 +41,12 @@ module Citron
     def lattice(pos, anchor)
       @seconds ||= Hash.new(0.0)
       loop do
-        forecast(@pending.shift(MuseDrafter::BLOCK), pos, anchor)
-        break if @pending.empty?
+        rows = @pending.shift(MuseDrafter::BLOCK)
+        if @pending.empty?
+          forecast(rows, pos, anchor)
+          break
+        end
+        forecast(rows, pos, anchor, MuseDrafter::INJECT_MODE)
       end
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       result = @arena[@graph.output*4, @graph.lattice_bytes]
@@ -55,7 +59,7 @@ module Citron
 
     private
 
-    def forecast(rows, pos, anchor)
+    def forecast(rows, pos, anchor, mode = 1)
       data = rows.map(&:last).join
       @arena[@graph.features*4, data.bytesize] = data unless data.empty?
       # Without rows, row 0 writes into a block slot the forecast overwrites.
@@ -66,9 +70,10 @@ module Citron
       @embedding.gather([anchor]) { |bytes| @arena.pointer(@graph.input*4, bytes) }
       @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      Compute.check(Compute.run_chain([@ctx], 1, 1))
-      @seconds[:run] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
-      @seconds[:runs] += 1
+      Compute.check(Compute.run_chain([@ctx], 1, mode))
+      key = mode == 1 ? :run : :inject
+      @seconds[key] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+      @seconds[mode == 1 ? :runs : :injections] += 1
     end
   end
 
@@ -149,7 +154,7 @@ module Citron
           if rounds.positive?
             warn '%d rounds, %d/%d accepted, %.3f emitted tokens/round' % [rounds, accepted, proposed, (emitted-1).to_f/rounds]
             elapsed.each { |name, s| warn '%.3f ms/round %s' % [s*1000/rounds, name] }
-            d.seconds&.each { |name, s| warn '%.3f %s/round drafter %s' % [name == :runs ? s/rounds : s*1000/rounds, name == :runs ? '' : 'ms', name] }
+            d.seconds&.each { |name, s| counts = %i[runs injections].include?(name); warn '%.3f %s/round drafter %s' % [counts ? s/rounds : s*1000/rounds, counts ? '' : 'ms', name] }
           end
         end
       end
