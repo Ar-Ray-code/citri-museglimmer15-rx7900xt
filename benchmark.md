@@ -492,7 +492,7 @@ The six frozen greedy DFlash2 runs used the same Q8_0 draft and emitted 256 toke
 | English | 128.15 / 139.55 / 149.15 | 139.55 | 51.38 / 58.00 / 60.25 | 58.00 | 227.5 |
 | Python | 214.53 / 199.33 / 211.01 | 211.01 | 72.21 / 78.80 / 74.75 | 74.75 | 269.8 |
 
-The embedding lookup decodes GGUF rows directly into the mapped upload ranges. The Q8 sparse K/V cache packs each head's eight FP16 scales into four words. At 262,144 positions this saves 160 MiB and brings ordinary target arenas down from 16.643 to 16.486 GiB. At 65,536 it saves 40 MiB. All four ordinary answers matched the pre-change outputs byte for byte. At RFC depth the compact cache passed all 29 rollback cases. A scalar step took 6.923 ms for 2.292 GB of active weights, giving 331.1 GB/s of useful weight reads, 48.8% of this card’s measured 678.5 GB/s sequential read rate. This estimate excludes K/V and intermediate traffic. Increasing the prompt batch from 768 to 960 then changed first-token time from 18.509 to 18.447 seconds on RFC code, 21.425 to 21.398 on English and 21.408 to 21.465 on Python, while using more scratch memory. The default remains 768.
+The embedding lookup decodes GGUF rows directly into the mapped upload ranges. The Q8 sparse K/V cache packs each head's eight FP16 scales into four words. At 262,144 positions this saves 160 MiB and brings ordinary target arenas down from 16.643 to 16.486 GiB. At 65,536 it saves 40 MiB. All four ordinary answers matched the pre-change outputs byte for byte. At RFC depth the compact cache passed all 29 rollback cases. A scalar step took 6.923 ms for 2.292 GB of active weights, giving 331.1 GB/s of useful weight reads, 44.9% of this card’s measured 737 GB/s sequential read rate (see [Lane and stride measurements](#lane-and-stride-measurements-on-the-rx-7900-xtx)). This estimate excludes K/V and intermediate traffic. Increasing the prompt batch from 768 to 960 then changed first-token time from 18.509 to 18.447 seconds on RFC code, 21.425 to 21.398 on English and 21.408 to 21.465 on Python, while using more scratch memory. The default remains 768.
 
 Before packing K/V scales, the ordinary RFC code run took 18.528 seconds to first token and emitted 141.92 tok/s. The DFlash2 decode medians were 140.90 on English and 211.82 on Python. The compact cache primarily saves memory. DFlash2 verifies each actual window length from one through eight. Previously it filled out the next power of two with copies of the anchor. At RFC depth, verifying five positions took 11.184 ms compared with 13.875 ms for eight. All 29 rollback cases matched the scalar candidate rows and the next full vocabulary logit vector. Sharing the immutable parameters across window widths reduced the 262k target verifier allocation by 379,072 bytes, from 18,433,547,840 to 18,433,168,768 bytes with the same five taps and 20 candidates. Target weights still occupy 14,022,996,480 bytes.
 
@@ -506,16 +506,18 @@ bin/citron-bench dflash --prompt english --trial 0 --label citron-dflash-english
 
 ## Lane and stride measurements on the RX 7900 XTX
 
-`bin/citron-bench memory` reads a 512 MiB device-local buffer filled with seeded random words. Each layout consumes every input word once and returns one checksum per 64 KiB of input. Timing covers submission through checksum readback. The driver shuffles the order on each round and reports the median and quartiles from 36 rounds after five warm-ups. It checks sums against the CPU and reads back the subgroup size from every workgroup. GB/s counts useful input bytes.
+`bin/citron-bench memory` reads a 512 MiB device-local buffer filled with seeded random words. Each layout consumes every input word once and returns one checksum per 64 KiB of input. Timing covers submission through checksum readback. The driver shuffles the order on each round and reports the median and quartiles from 36 rounds after five warm-ups. It checks sums against the CPU and reads back the subgroup size from every workgroup. GB/s counts useful input bytes. The table was re-measured on 2026-12-19. Four wave64 runs of the sequential vec4 layout gave medians of 734.8 to 738.7 GB/s, so the other sections use 737 GB/s as the sequential read rate.
 
 | Access pattern | Default wave64, GB/s | Requested wave32, GB/s |
 |---|---:|---:|
-| Contiguous scalar reads | 767 | 748 |
-| Eight 64 MiB regions, consecutive lanes rotate between regions | 639 | 673 |
-| Eight regions, 16 adjacent lanes read each region | 683 | 747 |
-| Eight regions, 32 adjacent lanes read each region | 717 | 744 |
-| Four active lanes per wave, adjacent words | 212 | 212 |
-| Sixteen active lanes per wave, adjacent words | 545 | 561 |
+| Sequential vec4 reads | 739 | 751 |
+| Contiguous scalar reads | 773 | 764 |
+| Eight 64 MiB regions, consecutive lanes rotate between regions | 621 | 662 |
+| Eight regions, 16 adjacent lanes read each region | 669 | 755 |
+| Eight regions, 32 adjacent lanes read each region | 725 | 756 |
+| Eight regions, 64 adjacent lanes read each region | 775 | 696 |
+| Four active lanes per wave, adjacent words | 213 | 214 |
+| Sixteen active lanes per wave, adjacent words | 554 | 574 |
 
 The region tests keep all lanes active. The active-lane tests mask part of each wave and give those lanes more iterations to cover the same bytes. Adjacent requests can share a memory transaction. How soon another lane or instruction consumes the remaining words also affects effective bandwidth. [AMD memory coalescing guidance](https://rocm.docs.amd.com/projects/HIP/en/latest/understand/performance_optimization.html#memory-coalescing-theory)
 
@@ -859,7 +861,7 @@ The wide prefill runs a recurrent column through the batch in registers, with th
 
 The 53k-token RFC and H2O tasks use prefill batch 256 for ordinary runs, 128 for DFlash2, temperature 1, seed 42 and a 262,144-token allocation. Both generated answers matched the previous ordinary runner byte for byte. The unedited C function passed all nine window-accounting tests. On the two frozen Strata trial-zero prompts, both ordinary runners used the same 65,024 input IDs, greedy sampling, a 65,536-token allocation and a 256-token output limit. Each continuation matched its previous run. The prefill target is 5,900 input tokens/s. The six-prompt comparison below measures ordinary and speculative decode on this compact build. [DFlash2 comparison](#compact-dflash2-on-stratas-frozen-prompts)
 
-At 53,145 active positions a median ordinary verifier step took 6.961 ms. The active weights total 2.292 GB per token, including the eight selected experts per layer. Dividing by step time gives 329.3 GB/s, or 48.5% of the card's measured 678.5 GB/s sequential bandwidth. This counts one read per active weight and excludes K/V, activations and physical cache effects. Using the same 2.292 GB numerator, the previous 8.771 ms step delivered 261.4 GB/s.
+At 53,145 active positions a median ordinary verifier step took 6.961 ms. The active weights total 2.292 GB per token, including the eight selected experts per layer. Dividing by step time gives 329.3 GB/s, or 44.7% of the card's measured 737 GB/s sequential bandwidth. This counts one read per active weight and excludes K/V, activations and physical cache effects. Using the same 2.292 GB numerator, the previous 8.771 ms step delivered 261.4 GB/s.
 
 In a separate instrumented 256-token batch near the end of the RFC, backbone and shared-expert projections took 59.0 ms and routed projections took 41.0 ms. Sparse attention took 25.1 ms, the recurrent update 7.7 ms and router projections 3.3 ms. The prefill target allows 43.4 ms for the entire batch.
 
