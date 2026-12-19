@@ -1,5 +1,55 @@
 # Citron benchmarks
 
+## Muse Glimmer 1.5 prefill on the RX 7900 XTX
+
+Branch `muse-glimmer` at `3d2250d`, INT4 Q4_K checkpoint (15.69 GB), the model's own data types (int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V, 4-bit full-attention K/V), batch 512, greedy, one run each with `diagnostics/muse-completion MODEL PROMPT 1`.
+
+| Context | Prefill at `24c946e` | Prefill at `3d2250d` | Target (peak clock) | Target (power-limited clock) |
+| --- | ---: | ---: | ---: | ---: |
+| 2K | 905 | 1,364 | ~2,550 | ~2,100 |
+| 20K | 636 | 1,257 | ~2,430 | ~2,000 |
+| 64K | 553 | 1,152 | ~2,240 | ~1,900 |
+
+### Roofline
+
+`diagnostics/bench-matrix-peak` measures 129.1 TFLOPS for FP16 and 135.4 T ops/s for int8 matrix instructions, with operands in registers; it runs at about 3.07 GHz and 250 W. Kernels that move data reach the card's 327 W power cap and run at about 2.53 GHz (sampled from `pp_dpm_sclk` and `power1_average` during `diagnostics/bench-muse-matrix`), which scales the int8 peak to about 112.7 T ops/s. Sequential reads run at 737 GB/s ([lane and stride measurements](#lane-and-stride-measurements-on-the-rx-7900-xtx)). On RDNA3 matrix and VALU instructions issue from the same SIMD, so their cycles add.
+
+Per 512-token batch the projections are 25.8 T int8 ops: 191 ms at the peak clock, about 229 ms at the power-limited one. Attention is 0.4 / 1.8 / 4.2 TFLOP at 2K / 20K / 64K, 3 / 14 / 32 ms at the FP16 peak. Weight reads (about 15 GB per batch, 20 ms at 737 GB/s) overlap the products. Activations between kernels approach zero once quantization and SwiGLU live in matrix epilogues.
+
+### Where a 20K batch goes
+
+About 407 ms per batch (`CITRON_PROFILE_PROMPT=1`, with `CITRON_JOIN_ALL=1` to serialize the dispatches; the kernel benchmarks below agree):
+
+| Part | Measured | Floor | Limit |
+| --- | ---: | ---: | --- |
+| Projections | ~323 ms | ~229 ms | 77–86 T ops/s against 112.7 |
+| Full-attention layers (13) | 43 ms (3.30 ms each) | ~11 ms | additive costs, below |
+| Sliding-window layers (39) | 15 ms (0.381 ms each) | ~4 ms | as full attention, with a copy instead of dequantization |
+| Per-token ops | ~25 ms | near 0 | quantization 7.6 + 6.2 + 2.0, prepare 4.7, merge 1.9, rotary 1.6 |
+
+`diagnostics/bench-muse-matrix MODEL TENSOR` times one projection for 512 tokens: `ffn_gate` takes 1.59–1.61 ms (84.8–85.9 T ops/s), `ffn_down` 1.75–1.78 ms (76.6–77.8), `attn_output` 0.39 ms, `attn_q` 0.37 ms, and `attn_k` or `attn_v` 0.15 ms (11 T ops/s, eight workgroups; they run without barriers beside Q and the gate). Per 256-column group a wave issues 128 int8 matrix instructions (4,096 cycles at 32 each) and 455 VALU instructions: the fold of int32 sums into FP32 (about 190, the minimum for this formulation) and unpacking and addresses (about 250). Without staging the kernel reaches 97.8 T ops/s. The remaining 12% is load latency: ACO copies prefetched registers at any branch join or loop phi, which needs `s_waitcnt vmcnt(0)` right after the loads, or sinks the loads below the matrix instructions. `ffn_down` and `attn_output` have 208 workgroups for about 144 resident slots and lose about another 10%.
+
+`FULL=1 diagnostics/bench-muse-attention 20000 muse_prompt_attention_full` times a full-attention layer; ablations add up: matrix instructions with operands in registers 1.84 ms (pure matrix cycles about 1.38 ms), shared-memory operand loads +0.61 ms (each 16×16 tile feeds one matrix instruction, and the eight waves of a workgroup read the same tiles), softmax +0.40 ms and 4-bit dequantization +0.42 ms, 3.27 ms in all against 3.30 measured. The kernel uses 240 VGPRs, the most for six waves per SIMD.
+
+### Changes
+
+- `6b61a7f` prompt attention computes S^T = K Q^T and O^T = V^T P^T so that the softmax stays in registers, maps ring slots without integer division and pads shared rows against bank conflicts; sliding-window rings hold BF16 values in FP16 in tile order (a sliding layer 1.37 → 0.444 ms).
+- `acfe60b` projections run on int8 matrix instructions with exact int32 group sums and fold once per 256 columns (`ffn_gate` 2.09 → 1.61 ms).
+- `a3afc3a` gate, up, SwiGLU and the statistics of its quantization run as one kernel; quantization reduces a token's statistics once instead of in every workgroup (about 36 → 16 ms per batch).
+- `5f49f6b` chunks every row sees skip masking (full layer 3.83 → 3.34 ms).
+- `9edf4eb` prompt batches merge attention splits per head (6.6 → 1.9 ms per batch).
+- `3d2250d` the projection loop unrolls by group (VALU per group 668 → 455).
+
+Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches already overlap), 64-row tiles, token-adjacent workgroup order, a two-way K split (+6% on `ffn_down` alone), 512-column raw staging with coalesced fetch (building the int8 A operand element by element costs four `v_perm` per matrix instruction), a shared-memory double buffer with one barrier per stage, `ACO_DEBUG=nosched`, stripping `MakePointerVisible` from `coopMatLoad` (about 1%), exp2 in the softmax (1–2%, not bit-identical), skipping settled rescales, 16 waves per attention workgroup, balanced dequantization tasks (VALU 1,003 → 854 per chunk, no time change) and prefetching the next chunk's cache words (256 VGPRs, five waves).
+
+### Next
+
+- Projection prefetch that the compiler cannot defeat (about 40 ms per batch), for example a hand-scheduled inner loop.
+- A two-way K split for `ffn_down` and `attn_output` (about 7 ms per batch).
+- Dequantizing full-attention K/V to FP16 once per batch, so that the kernel copies instead (about 2–3 ms per batch).
+- The per-token norm and quantization passes (about 25 ms per batch).
+- Attention operand reuse, which needs registers the kernel does not have at six waves per SIMD.
+
 ## IQ3_XXS with 65,024 input tokens in a 256K window
 
 At `595609a`, Citron processed each 65,024-token prompt from an empty cache in a 262,144-token window on one RX 7900 XTX. Rates are tokens/s from unprofiled greedy runs. Prefill covers the full prompt (`prompt eval`). Decode covers the 255 output tokens after the first. Ordinary cells are medians of four runs, DFlash2 cells one run each.
