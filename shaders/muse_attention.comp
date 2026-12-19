@@ -84,6 +84,9 @@ void full_tile(uint kvhead,uint lane,uint top,uint first,out float out_acc[4]) {
     [[unroll]] for(uint h=0;h<4;h++) [[unroll]] for(uint n=0;n<8;n++) acc[h][n]=0;
     float scale=inversesqrt(float(DIM));
     uint chunks=min(p.chunks,(top-first)/32+1);
+    // This lane's eight channels of every head stay in registers.
+    float query[HEADS][8];
+    [[unroll]] for(uint h=0;h<HEADS;h++) [[unroll]] for(uint n=0;n<8;n++) query[h][n]=queries[h*DIM+8*j+n];
     ChunkWords current;
     load_chunk(first,kvhead,lane,top,current);
     for(uint c=0;c<chunks;c++) {
@@ -97,7 +100,7 @@ void full_tile(uint kvhead,uint lane,uint top,uint first,out float out_acc[4]) {
             dequantize_word(current.k[pass].x,current.k[pass].y,key);
             [[unroll]] for(uint h=0;h<HEADS;h++) {
                 dots[h]=0;
-                [[unroll]] for(uint n=0;n<8;n++) dots[h]+=key[n]*queries[h*DIM+8*j+n];
+                [[unroll]] for(uint n=0;n<8;n++) dots[h]+=key[n]*query[h][n];
             }
             [[unroll]] for(uint h=0;h<HEADS;h++) {
                 float sc=subgroupClusteredAdd(dots[h],16);
