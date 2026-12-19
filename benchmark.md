@@ -131,6 +131,18 @@ The prompt batch has not changed since `3d2250d`: 18,619 tokens of this file pre
 
 Removing dispatches, as for decode, does not work here: the parts add up to 562 ms against 424, because the clock follows the data at the power limit. A batch runs at 2,550 MHz and 275 W; without the per-token ops (so the projections multiply garbage) it runs at 2,737 MHz at the same power. `muse_matrix_int8` on `ffn_down` alone runs at 71.6 T ops/s, 2,547 MHz and 273 W, while `diagnostics/bench-matrix-peak` (operands in registers) reaches 130 T ops/s at about 200 W. The projections' data movement (shared-memory staging, unpacking, loads) costs twice: issue slots, and the power that lowers the clock.
 
+Where a projection's time goes, for 512 tokens at `e6814e3` (`diagnostics/bench-muse-matrix MODEL TENSOR muse_matrix_ablationN`, `LAYERS=16`; the ablations are in `diagnostics/shaders/muse_matrix_ablation.comp`):
+
+| Variant | `ffn_gate` (624 workgroups) | `ffn_down` (208 workgroups) |
+| --- | ---: | ---: |
+| whole kernel | 1.586 ms, 85.8 T ops/s | 1.778 ms, 76.5 T ops/s |
+| global loads, no shared-memory stores | 1.546 ms | 1.713 ms |
+| no staging (no loads, no stores) | 1.446 ms | 1.618 ms |
+| matrix products and the fold only | 1.362 ms, 99.9 T ops/s | 1.546 ms, 88.0 T ops/s |
+| staging alone, no products | 0.301 ms | 0.257 ms |
+
+The matrix core runs at 95% of the matrix peak at its clock (about 2.42 GHz). Staging costs about 10% and the tile loads from shared memory about 5%, and they do not overlap the products: on RDNA3 the matrix instructions issue on the same SIMD. `ffn_down` and `attn_output` (6,656 rows, 208 workgroups) lose about 12% more in the partial second round: a workgroup uses 240 VGPRs and 39 KB of shared memory, so a WGP holds three, 144 on the card. Until `e6814e3` the stage fetch sat behind a branch, and the compiler waited for its loads at the join; fetching the last stage again instead gained 4-6% with bit-identical outputs. Double-buffering the stages in shared memory (64-column stages, one barrier per stage, 42 KB) was bit-identical but 5-10% slower: twice the barriers, and the compiler moved the prefetch below them.
+
 llama.cpp's Vulkan backend (upstream `a5377922f`, `llama-bench -dev Vulkan1 -fa 1`) is slower on the same checkpoint: 906-934 tokens/s for a 512- or 2,048-token batch at an empty context and 727-818 at 20,480, against Citron's 1,364 and 1,257.
 
 ### Changes

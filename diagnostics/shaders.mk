@@ -90,3 +90,9 @@ build/muse_rows_swiglu_ablation%.spv: diagnostics/shaders/muse_rows_ablation.com
 
 build/tile_matvec_ablation%.spv: diagnostics/shaders/tile_matvec_ablation.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -Ishaders -DABL=$* -O $< -o $@
+
+ABLATION_SHADERS += $(foreach a,0 1 2 3 4,muse_matrix_ablation$(a))
+diagnostics: $(addprefix build/,$(addsuffix .spv,$(foreach a,0 1 2 3 4,muse_matrix_ablation$(a))))
+
+build/muse_matrix_ablation%.spv: diagnostics/shaders/muse_matrix_ablation.comp shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -Ishaders -DABL=$* -O $< -o $@
