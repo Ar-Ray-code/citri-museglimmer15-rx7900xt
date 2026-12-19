@@ -10,19 +10,48 @@ module Citron
   # Deferred rows (at most sixteen) run with the next forecast; others run
   # at once, sixteen at a time, without a forecast.
   class MuseDraft
-    def self.open(draft, target, capacity, verifier)
+    # With a lifetime (the server's), the drafter outlives the block and can
+    # save and restore its K/V rings.
+    def self.open(draft, target, capacity, verifier, lifetime: nil)
       contexts, offsets = verifier.tap_sources.transpose
       graph = MuseDrafter.new(draft, target, capacity, sources: offsets)
       embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
-      graph.run(resident: true, shared: contexts) do |ctx, arena, _|
+      lifetime&.defer { embedding.close }
+      graph.run(resident: true, shared: contexts, lifetime: lifetime) do |ctx, arena, _|
         yield new(graph, ctx, arena, embedding)
       end
     ensure
-      embedding&.close
+      embedding&.close unless lifetime
+    end
+
+    def state_bytes = @graph.zero.sum { |_, words| words*4 }
+
+    # The K/V rings after the committed rows, including a deferred set,
+    # shaped as the Qwen4 drafter's snapshots for the prompt cache.
+    def snapshot
+      flush_injection
+      Compute.check(Compute.run_chain([@ctx], 1, Compute::SAVE_STATE))
+      [nil, nil, Compute.read_state(@arena, @graph.zero)]
+    end
+
+    # Rings from a snapshot, or cleared (nil): a cleared drafter sees no
+    # context until rows are injected again.
+    def rewind(snapshot)
+      @pending = nil
+      Compute.write_state(@arena, @graph.zero, snapshot&.last)
+      Compute.check(Compute.run_chain([@ctx], 1, Compute::LOAD_STATE))
+    end
+
+    # Injects a deferred set now, while the target's last run still holds
+    # its rows.
+    def flush_injection
+      pending, @pending = @pending, nil
+      forecast(pending, pending[0], 0, MuseDrafter::INJECT_MODE) if pending
     end
 
     def initialize(graph, ctx, arena, embedding)
       @graph, @ctx, @arena, @embedding = graph, ctx, arena, embedding
+      @seconds = Hash.new(0.0)
       @pending = nil
     end
 
@@ -84,6 +113,54 @@ module Citron
     end
   end
 
+  # The DFlash2 rounds after the first sampled token (the anchor): the
+  # drafter forecasts a block after each anchor, and the target verifies
+  # the anchor and up to width-1 proposals in one pass. Yields each emitted
+  # token, at most limit, and stops at an end-of-generation token. The
+  # anchor's deferred injection must be pending in the drafter.
+  module MuseDFlash
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence)
+      clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      rounds = emitted = proposed = accepted = 0
+      elapsed = Hash.new(0.0)
+      emit = lambda do |id|
+        break false if Vocab.eog?(vocab, id)
+        yield id
+        emitted += 1
+        emitted < limit
+      end
+      live = emit.call(anchor)
+      while live
+        sampling = sampling.after_token(anchor)
+        pos = v.position
+        t = clock.call
+        proposals = pos+width <= capacity ? DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence) : []
+        elapsed[:draft] += clock.call-t
+        t = clock.call
+        rows = v.verify([anchor]+proposals.map(&:first))
+        elapsed[:verify_run] += clock.call-t
+        good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
+        v.commit(1+good)
+        t = clock.call
+        d.inject(pos, 0, 1+good, defer: true)
+        elapsed[:features] += clock.call-t
+        rounds += 1
+        if rounds == 20 && ENV['CITRON_PROFILE_DRAFT']
+          d.times.sort_by { |_, ms| -ms }.each { |name, ms| warn 'draft GPU %-50s %8.3f ms' % [name, ms] }
+          if proposals.size == width-1
+            v.verification_times(width).sort_by { |_, ms| -ms }.each { |name, ms| warn "verify #{width} GPU %-50s %8.3f ms" % [name, ms] }
+          end
+        end
+        accepted += good
+        proposed += proposals.size
+        proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
+        anchor = next_id
+        live = emit.call(anchor) if live
+      end
+      [rounds, emitted, proposed, accepted, elapsed]
+    end
+  end
+
   module Generation
     # DFlash2 decode: the drafter forecasts a block after each anchor, and the
     # target verifies the anchor and up to width-1 proposals in one pass.
@@ -119,42 +196,8 @@ module Citron
           d.inject(ids.size-1, 0, 1, defer: true)
           anchor = sampling.sample(row, rng)
           first = clock
-          rounds = emitted = proposed = accepted = 0
-          elapsed = Hash.new(0.0)
-          emit = lambda do |id|
-            break false if Vocab.eog?(vocab, id)
-            yield id
-            emitted += 1
-            emitted < limit
-          end
-          live = emit.call(anchor)
-          while live
-            sampling = sampling.after_token(anchor)
-            pos = v.position
-            t = clock
-            proposals = pos+width <= capacity ? DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence) : []
-            elapsed[:draft] += clock-t
-            t = clock
-            rows = v.verify([anchor]+proposals.map(&:first))
-            elapsed[:verify_run] += clock-t
-            good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
-            v.commit(1+good)
-            t = clock
-            d.inject(pos, 0, 1+good, defer: true)
-            elapsed[:features] += clock-t
-            rounds += 1
-            if rounds == 20 && ENV['CITRON_PROFILE_DRAFT']
-              d.times.sort_by { |_, ms| -ms }.each { |name, ms| warn 'draft GPU %-50s %8.3f ms' % [name, ms] }
-              if proposals.size == width-1
-                v.verification_times(width).sort_by { |_, ms| -ms }.each { |name, ms| warn "verify #{width} GPU %-50s %8.3f ms" % [name, ms] }
-              end
-            end
-            accepted += good
-            proposed += proposals.size
-            proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
-            anchor = next_id
-            live = emit.call(anchor) if live
-          end
+          rounds, emitted, proposed, accepted, elapsed = MuseDFlash.decode(v, d, vocab, anchor, limit, capacity, width, sampling,
+                                                                          rng, draft_rng, confidence) { |id| yield id }
           seconds = clock-first
           warn 'prefill %d tokens at batch %d in %.3f s (%.1f tokens/s)' % [prompt.size, batch, prefill_seconds, prompt.size/prefill_seconds] if prompt.size > 0
           warn 'first token %.3f s from ready, %d emitted, %.2f emitted tokens/s' % [first-ready, emitted, [emitted-1, 0].max/seconds]

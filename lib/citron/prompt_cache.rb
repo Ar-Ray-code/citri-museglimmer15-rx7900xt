@@ -143,37 +143,54 @@ module Citron
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
-        if @drafter && stop-pos > 2048
-          # Everything before this suffix falls out of the drafter's sliding window.
-          @drafter.rewind(nil)
-        end
-        @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
-          begin
-            timings&.advance_prompt(n)
-          rescue Cancelled
-            # The drafter may have skipped the prefix of this batch in
-            # anticipation of a sliding window that will never arrive.
-            if @drafter
-              @target.rewind(0,nil)
-              @drafter.rewind(nil)
-              self.checkpoints = {}
-            end
-            raise
-          end
-          next unless @drafter
-          offset = [stop-2048-first,0].max
-          retained = [n-2048,0].max
-          (offset...n).step(32) do |i|
-            @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
-          end
-        end
+        prefill_segment(ids, pos, stop, timings)
         checkpoint(stop)
       end
       if limit.zero?
         timings&.finish_prompt
         return
       end
+      decode(ids, boundary, limit, sampling, seed, timings, &emit)
+    rescue Cancelled
+      raise
+    rescue StandardError
+      # A failed dispatch may already have changed part of the device state.
+      release_graph
+      raise
+    end
 
+    private
+
+    # Prefills ids[pos...stop], injecting the drafter's features.
+    def prefill_segment(ids, pos, stop, timings)
+      if @drafter && stop-pos > 2048
+        # Everything before this suffix falls out of the drafter's sliding window.
+        @drafter.rewind(nil)
+      end
+      @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+        begin
+          timings&.advance_prompt(n)
+        rescue Cancelled
+          # The drafter may have skipped the prefix of this batch in
+          # anticipation of a sliding window that will never arrive.
+          if @drafter
+            @target.rewind(0,nil)
+            @drafter.rewind(nil)
+            self.checkpoints = {}
+          end
+          raise
+        end
+        next unless @drafter
+        offset = [stop-2048-first,0].max
+        retained = [n-2048,0].max
+        (offset...n).step(32) do |i|
+          @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
+        end
+      end
+    end
+
+    # Steps the last prompt token and decodes up to limit tokens.
+    def decode(ids, boundary, limit, sampling, seed, timings, &emit)
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)
@@ -192,15 +209,7 @@ module Citron
           token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
-    rescue Cancelled
-      raise
-    rescue StandardError
-      # A failed dispatch may already have changed part of the device state.
-      release_graph
-      raise
     end
-
-    private
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.

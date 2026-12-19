@@ -81,37 +81,77 @@ module Citron
   end
 
   # The target side of DFlash2: prompt batches, scalar steps and verification,
-  # and the feature rows of the last run.
+  # and the feature rows of the last run. With a lifetime (the server's), the
+  # contexts outlive the block, and the verifier tracks the tokens whose K/V
+  # it holds so that the prompt cache can save, restore and rewind them:
+  # full-attention K/V by absolute position, the sliding-window rings as
+  # state snapshots.
   class MuseVerifier
-    attr_reader :position, :device, :batch
+    attr_reader :position, :device, :batch, :tokens
 
-    def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil)
+    def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil, lifetime: nil)
       graphs = MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
+      lifetime&.defer { rows.close }
       bind = lambda do |active, device|
         if active.size == graphs.size
-          yield new(active, rows, model, candidates, sampling, batch, device)
+          yield new(active, rows, model, candidates, sampling, batch, device, capacity, track: !!lifetime)
         else
           graph = graphs.fetch(active.size)
           previous = [active.last[1], active.last[0].output] unless active.empty?
-          graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: graph == graphs.last) do |ctx, arena, name|
+          graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: graph == graphs.last,
+                    lifetime: lifetime) do |ctx, arena, name|
             bind.call(active + [[graph, ctx, arena]], name)
           end
         end
       end
       bind.call([], nil)
     ensure
-      rows&.close
+      rows&.close unless lifetime
     end
 
-    def initialize(active, rows, model, candidates, sampling, batch, device)
+    def initialize(active, rows, model, candidates, sampling, batch, device, capacity, track: false)
       @active, @rows, @candidates, @batch, @device = active, rows, candidates, batch, device
       @width = model.metadata.fetch('muse-glimmer.embedding_length')
+      @capacity = capacity
       @chain = active.map { |_, ctx, _| ctx }
       @taps = active.filter_map { |g, ctx, _| [ctx, g.tap] if g.tap }
-      raise 'expected five feature taps' unless @taps.size == 5
+      raise 'expected five feature taps or none' unless @taps.empty? || @taps.size == 5
       @history = [] if sampling&.penalties?
+      @tokens = [] if track
       @position = 0
+    end
+
+    def state_bytes = @active[0...-1].sum { |g, _, _| g.zero.sum { |_, words| words*4 } }
+    def kv_bytes(tokens) = @active.sum { |g, _, _| g.kv_bytes(tokens) }
+
+    def transfer_kv(tokens, kv, stored_tokens = nil)
+      pos = 0
+      @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos) }
+    end
+
+    # The sliding-window rings (and the groups' other state) at the current
+    # position, shaped as Qwen4Verifier's snapshots for the prompt cache.
+    def snapshot
+      Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
+      [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.zero) }, nil]
+    end
+
+    # Back to `position`, whose snapshot holds the rings there (nil resets
+    # them at position 0). Full-attention K/V past the position stay hidden
+    # by the causal bound until new tokens overwrite them.
+    def rewind(position, snapshot)
+      raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
+      states, = snapshot
+      reader = states&.each
+      @active[0...-1].each do |g, _, arena|
+        Compute.write_state(arena, g.zero, reader && Array.new(g.zero.size) { reader.next })
+      end
+      Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::LOAD_STATE))
+      @tokens.slice!(position..)
+      @position = position
+      @history = @tokens.last(Sampling::HISTORY) if @history
+      @pending = nil
     end
 
     def penalty_history=(ids)
@@ -119,12 +159,28 @@ module Citron
     end
 
     # Prompt batches of the full width, the last one padded by repeating
-    # its last position, which writes no K/V. Yields each batch's position
-    # and token count before the next batch replaces its features.
-    def prefill(ids)
-      ids.each_slice(@batch) do |slice|
-        forward(slice, 1, false, pad: @batch)
-        yield @position-slice.size, slice.size if block_given?
+    # its last position, which writes no K/V. With tails: true, a remainder
+    # shorter than TAIL_BATCH runs as verification-width rows (8 at a time,
+    # then the rest) instead of a padded batch. Yields each run's position
+    # and token count before the next run replaces its features.
+    TAIL_BATCH = 64
+    def prefill(ids, tails: false)
+      raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+      offset = 0
+      while offset < ids.size
+        rest = ids.size-offset
+        batched = !tails || rest >= TAIL_BATCH
+        n = [rest, batched ? @batch : 8].min
+        slice = ids.slice(offset, n)
+        if batched
+          forward(slice, 1, false, pad: @batch)
+        else
+          forward(slice, n == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(n), false)
+        end
+        @tokens&.concat(slice)
+        @history = (@history + slice).last(Sampling::HISTORY) if @history
+        yield @position-n, n if block_given?
+        offset += n
       end
     end
 
@@ -138,7 +194,11 @@ module Citron
       sums
     end
 
-    def step(id) = forward([id], 0, true).first
+    def step(id)
+      row = forward([id], 0, true).first
+      @tokens&.push(id)
+      row
+    end
 
     # Rows describe the distribution after each input (anchor first).
     def verify(ids)
@@ -154,6 +214,7 @@ module Citron
       raise RangeError, 'invalid accepted prefix' unless count.between?(1, ids.size)
       @position = position + count
       @history = (@history + ids.first(count)).last(Sampling::HISTORY) if @history
+      @tokens&.concat(ids.first(count))
       @pending = nil
     end
 
