@@ -224,7 +224,15 @@ module Citron
       if second.zero?
         params[10] = @peak_of.fetch(args[1], 0)
         if rows_kernel
-          @prompt_dispatches << [prompt_kernel(rows_kernel, [first, 0]), params.pack('L16'), rows/8, 1]
+          # Projections of one input (the query, key, value and gate rows)
+          # run without barriers between them, so that each one's ramp and
+          # tail overlap the next one's weight stream.
+          sequence = prompt_operations
+          at = sequence.index { |op| op[2].equal?(args) }
+          following = at && sequence[at+1]
+          independent = following && following[0].is_a?(Integer) && following[0] >= KERNELS.size &&
+            following[2][1] == args[1] && following[2][3] == args[3] && following[2][1] != args[2] && params[10].zero?
+          @prompt_dispatches << [prompt_kernel(rows_kernel, [first, 0]), params.pack('L16'), rows/8, 1, independent || nil]
           return
         end
         @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, 0]), params.pack('L16'), rows/16, 1]
