@@ -34,7 +34,11 @@ module Citron
       raise ArgumentError, "prompt batches must be at most #{RING_SLACK} tokens" if batch > RING_SLACK
       @last_layer = layers.to_a.last
       @candidates, @sampling = candidates, sampling
+      @norm_units = []
+      @branch_ops = {}
       super(model, layers, *args, batch: batch, **kwargs)
+      # Decode runs the fused sequence; prompt schedules keep the generic ops.
+      @dispatches = fuse_norm_units(@dispatches, @resolve)
       mark_independent_projections
     end
 
@@ -310,8 +314,10 @@ module Citron
     def branch_norm(x, name)
       blocks = @emb / 32
       weighted, qx, sums, inv = alloc(@emb), alloc(10 * blocks), alloc(blocks), alloc(1)
-      record(2, blocks, x, 0, 0, weight(name + '.weight').first, weighted, qx, sums)
+      branch_weight = weight(name + '.weight').first
+      record(2, blocks, x, 0, 0, branch_weight, weighted, qx, sums)
       record(0, 1, 12, sums, inv, blocks, @emb, bits(POST_NORM_EPS))
+      @branch_ops[weighted] = [@dispatches[-2], x, branch_weight]
       [weighted, inv]
     end
 
@@ -330,7 +336,45 @@ module Citron
       record(0, @emb / 256, 26, x, b, factor, h, norm_weight, stats)
       record(0, @emb / 256, 33, x, b, factor, norm_weight, stats, qx, blocks, @eps, @emb, alloc(2))
       @quantized[qx] = qx
+      # Decode runs the branch norm, the residual addition and quantization
+      # as one workgroup (muse_norm_scalar) when its four ops are consecutive
+      # in this graph.
+      first, branch_x, branch_weight = @branch_ops[b] if branch
+      if first && @dispatches[-4].equal?(first) && @emb <= NORM_UNIT_WIDTH
+        @norm_units << [first, @dispatches.last, 4, [branch_x, branch_weight, x, h, norm_weight, qx, bits(POST_NORM_EPS), @eps, @emb]]
+      end
       [branch ? h : x, qx]
+    end
+
+    # The widest row muse_norm_scalar handles.
+    NORM_UNIT_WIDTH = 8192
+
+    # OPS with each norm unit's run of generic ops replaced by its
+    # muse_norm_scalar dispatch (addresses through RESOLVE, once placed).
+    def fuse_norm_units(ops, resolve = nil)
+      return ops if @norm_units.empty?
+      starts = @norm_units.to_h { |first, last, count, params| [first.object_id, [last, count, params]] }
+      kernel = prompt_kernel('muse_norm_scalar')
+      result = []
+      i = 0
+      while i < ops.size
+        last, count, params = starts[ops[i].object_id]
+        unless last
+          result << ops[i]
+          i += 1
+          next
+        end
+        raise 'norm unit ops were rewritten' unless ops[i+count-1].equal?(last)
+        params = params.map(&resolve) if resolve
+        result << [kernel, 1, params + Array.new(16 - params.size, 0)]
+        i += count
+      end
+      result
+    end
+
+    def extra_placement_schedules
+      fused = fuse_norm_units(@dispatches)
+      fused.equal?(@dispatches) ? [] : [['decode', fused]]
     end
 
     # The model's activation quantization of a projection input.
@@ -339,6 +383,9 @@ module Citron
       stats, qx = alloc(2 * cols / 32), alloc(10 * cols / 32)
       record(0, cols / 256, 26, x, 0, 0, 0, 0, stats)
       record(0, cols / 256, 33, x, 0, 0, 0, stats, qx, cols / 32, 0, cols, alloc(2))
+      # One workgroup reading a wider row (the FFN's 19,968) takes longer than
+      # the two ops.
+      @norm_units << [@dispatches[-2], @dispatches.last, 2, [0, 0, x, 0, 0, qx, 0, 0, cols]] if cols <= NORM_UNIT_WIDTH
       qx
     end
 
