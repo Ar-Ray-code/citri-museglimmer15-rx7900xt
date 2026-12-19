@@ -125,6 +125,14 @@ About 407 ms per batch (`CITRON_PROFILE_PROMPT=1`, with `CITRON_JOIN_ALL=1` to s
 
 `FULL=1 diagnostics/bench-muse-attention 20000 muse_prompt_attention_full` times a full-attention layer; ablations add up: matrix instructions with operands in registers 1.84 ms (pure matrix cycles about 1.38 ms), shared-memory operand loads +0.61 ms (each 16×16 tile feeds one matrix instruction, and the eight waves of a workgroup read the same tiles), softmax +0.40 ms and 4-bit dequantization +0.42 ms, 3.27 ms in all against 3.30 measured. The kernel uses 240 VGPRs, the most for six waves per SIMD.
 
+### Re-measured at `6536d61`
+
+The prompt batch has not changed since `3d2250d`: 18,619 tokens of this file prefill at 1,212 tokens/s with a 262,144-token context (1,264 with 32,768), and 93,008 tokens at 1,022, with or without the drafter. Timestamps (`CITRON_PROFILE=1 CITRON_PROFILE_PROMPT=1 CITRON_JOIN_ALL=1`, about 21K positions) put a 512-token batch at 446 ms, 424 ms uninstrumented: `muse_matrix_swiglu` 178 ms, the other projections 178 ms, full attention 51 ms, sliding attention 14.6 ms and the per-token ops 25 ms. Dispatches here take milliseconds, so timestamps cost about 1 ms per batch.
+
+Removing dispatches, as for decode, does not work here: the parts add up to 562 ms against 424, because the clock follows the data at the power limit. A batch runs at 2,550 MHz and 275 W; without the per-token ops (so the projections multiply garbage) it runs at 2,737 MHz at the same power. `muse_matrix_int8` on `ffn_down` alone runs at 71.6 T ops/s, 2,547 MHz and 273 W, while `diagnostics/bench-matrix-peak` (operands in registers) reaches 130 T ops/s at about 200 W. The projections' data movement (shared-memory staging, unpacking, loads) costs twice: issue slots, and the power that lowers the clock.
+
+llama.cpp's Vulkan backend (upstream `a5377922f`, `llama-bench -dev Vulkan1 -fa 1`) is slower on the same checkpoint: 906-934 tokens/s for a 512- or 2,048-token batch at an empty context and 727-818 at 20,480, against Citron's 1,364 and 1,257.
+
 ### Changes
 
 - `6b61a7f` prompt attention computes S^T = K Q^T and O^T = V^T P^T so that the softmax stays in registers, maps ring slots without integer division and pads shared rows against bank conflicts; sliding-window rings hold BF16 values in FP16 in tile order (a sliding layer 1.37 → 0.444 ms).

@@ -3,10 +3,15 @@
 # drop in a forward's median time when its dispatches are removed from the
 # recorded schedule (benchmark.md, "How it is measured").
 #
-#   diagnostics/muse-components MODEL.gguf DRAFT.gguf [decode] [verify] [draft]
+#   diagnostics/muse-components MODEL.gguf DRAFT.gguf [decode] [verify] [draft] [prefill]
 #
 # decode times a plain decode step (verification width 1), verify a
-# width-8 verification and draft one drafter run (back-to-back run_chain).
+# width-8 verification, draft one drafter run (back-to-back run_chain) and
+# prefill one 512-token prompt batch ending at the context depth. Prefill
+# runs at the power limit, where the clock follows the data: removing a
+# component changes the clock of the rest (removing the small ops raises it
+# 7%), so its parts do not add up; time prefill with timestamps instead
+# (diagnostics/muse-completion with CITRON_PROFILE_PROMPT=1).
 # The context holds POSITIONS tokens (default 2000) of TEXT (default
 # benchmark.md, repeated as needed). LIST=1 prints each schedule's dispatch
 # labels and counts instead; DROP=label[,label] (or all) times one removal.
@@ -105,6 +110,16 @@ def measure(mode, target_path, draft_path)
   model = GGUF.new(target_path)
   vocab = Vocab.open(target_path)
   ids = context(vocab, Integer(ENV.fetch('POSITIONS', 2000)))
+  if mode == 'prefill'
+    # Whole batches only: the last one ends at the context depth, and runs
+    # again (rewriting the same K/V) for each timing.
+    ids = ids.first(ids.size/512*512)
+    MuseVerifier.open(model, ids.size + 256, taps: [], batch: 512, candidates: 1, sampling: nil) do |v|
+      v.prefill(ids)
+      chain, active = v.instance_variable_get(:@chain), v.instance_variable_get(:@active)
+      return median(12.times.map { t = clock; Compute.check(Compute.run_chain(chain, active.size-1, 1)); clock - t }.drop(2)) * 1e3
+    end
+  end
   MuseVerifier.open(model, ids.size + 256, taps: TAPS, batch: 512, candidates: 1, sampling: nil) do |v|
     v.prefill(ids[0...-1])
     if mode == 'draft'
@@ -157,6 +172,20 @@ def components(mode)
      ['norm units', ['muse_norm_scalar', 'muse_norm_scalar post_attention_norm', 'muse_norm_scalar post_ffw_norm']],
      ['SwiGLU and input quantization', ['op 34', 'op 26', 'op 30', 'op 27']],
      ['rotary, cache and others', ['op 28', 'op 5', 'op 13', 'op 29', 'op 0', 'prepare_prompt', 'op 12', 'op 10', 'op 23', 'op 32']]]
+  when 'prefill'
+    m = ->(t) { "muse_matrix_int8 #{t}" }
+    [['gate+up', ['muse_matrix_swiglu ffn_gate'], %w[ffn_gate ffn_up]],
+     ['ffn_down', [m['ffn_down']], %w[ffn_down]],
+     ['Q, K, V, gate', %w[attn_q attn_k attn_v attn_gate].map(&m), %w[attn_q attn_k attn_v attn_gate]],
+     ['attn_output', [m['attn_output']], %w[attn_output]],
+     ['full attention (13 layers)', ['muse_prompt_attention_full']],
+     ['sliding attention (39 layers)', ['muse_prompt_attention']],
+     ['attention merge (op 31)', ['op 31']],
+     ['norms and quantization (ops 26, 30, 27)', ['op 26', 'op 30', 'op 27']],
+     ['prepare_prompt', ['prepare_prompt']],
+     ['Q/K norm and rotary (op 5)', ['op 5']],
+     ['cache writes (op 28)', ['op 28']],
+     ['residual and others (ops 12, 29, 10, 0)', ['op 12', 'op 29', 'op 10', 'op 0']]]
   else
     [['output head, 8 rows', ['muse_verify_rows8 output'], %w[target:output]],
      ['gate+up, 16 rows', ['muse_verify_swiglu ffn_gate'], %w[ffn_gate ffn_up]],
