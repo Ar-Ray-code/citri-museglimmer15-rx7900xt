@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # Muse Glimmer time per component, without timestamps: each component is the
 # drop in a forward's median time when its dispatches are removed from the
-# recorded schedule (benchmark.md, "How it is measured").
+# recorded schedule (benchmark-muse-glimmer.md, "How it is measured").
 #
 #   diagnostics/muse-components MODEL.gguf DRAFT.gguf [decode] [verify] [draft] [prefill]
 #

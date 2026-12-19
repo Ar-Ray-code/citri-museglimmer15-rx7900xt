@@ -1,3 +1,26 @@
+# Citron for Muse Glimmer
+
+Citron runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX, with Meta's DFlash2 drafter and the model's vision projector. With the drafter it decoded **139.0 tokens/s** on average over [six short questions](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) (83.1 to 200.7), against 46.2 tokens/s for plain decoding.
+
+| Measurement | Tokens/s |
+| --- | ---: |
+| Plain decode, 2,000-token context | 46.2 |
+| DFlash2 decode, six short questions (average) | 139.0 |
+| Prefill, 18,619-token prompt | 1,253 |
+| Prefill, 92,857-token prompt | 1,052 |
+
+[Build and use](benchmark-muse-glimmer.md#build-and-use) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
+
+- Add `--draft` with the DFlash2 drafter for speculative decoding.
+- The server (`--listen`) renders chats with the model's own template, returns its reasoning and tool calls, and keeps sessions in the prompt cache.
+- For image input, start the server with `--mmproj` and the model's projector.
+- The default context is 262,144 tokens. With the drafter and the projector the server uses 22.8 GiB of VRAM.
+- `--langfix`, `--looped` and `--dflash2-adaptive` are Qwen4 options.
+
+The rest of this README is unchanged from upstream.
+
+---
+
 **Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citron/wiki).**
 
 # Citron

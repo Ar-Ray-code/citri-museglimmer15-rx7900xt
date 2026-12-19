@@ -1,5 +1,5 @@
 // Timing ablations of shaders/muse_verify_rows.comp (a copy at 006fe35;
-// results in benchmark.md). Outputs are not meaningful except at ABL=0.
+// results in benchmark-muse-glimmer.md). Outputs are not meaningful except at ABL=0.
 //   ABL=1 weight loads and staged activations, no arithmetic
 //   ABL=2 weight loads only; ABL=3 code words only (no block metadata)
 //   REMAP a workgroup's rows' tiles of a chunk placed next to each other

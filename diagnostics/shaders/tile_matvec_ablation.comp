@@ -1,5 +1,5 @@
 // Timing ablations of shaders/tile_matvec.comp, the decode projection (a
-// copy at d31a4f1; results in benchmark.md). For Q4_K compact tiles only;
+// copy at d31a4f1; results in benchmark-muse-glimmer.md). For Q4_K compact tiles only;
 // the outputs are not meaningful except at ABL=0.
 //   ABL=1 the block's weight words only; ABL=2 weights and activations
 // diagnostics/bench-muse-matrix MODEL blk.0.ffn_down.weight tile_matvec_ablation1

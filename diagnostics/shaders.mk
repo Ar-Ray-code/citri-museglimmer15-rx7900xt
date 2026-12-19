@@ -77,7 +77,7 @@ HIPCC ?= hipcc
 build/bench-cu-split: diagnostics/bench_cu_split.hip | build
 	$(HIPCC) -O3 --offload-arch=gfx1100 $< -o $@
 
-# Timing ablations of the Muse projection kernels (benchmark.md).
+# Timing ablations of the Muse projection kernels (benchmark-muse-glimmer.md).
 ABLATION_SHADERS = $(foreach a,0 1 2 3,muse_rows_ablation$(a) muse_rows_swiglu_ablation$(a)) \
     $(foreach a,0 1 2,tile_matvec_ablation$(a))
 diagnostics: $(addprefix build/,$(addsuffix .spv,$(ABLATION_SHADERS)))
