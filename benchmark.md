@@ -1,5 +1,27 @@
 # Citron benchmarks
 
+## Muse Glimmer 1.5 DFlash2 on the RX 7900 XTX
+
+Branch `muse-glimmer` at `fa40a9f`, Meta's drafter, greedy, 200 output tokens, an 8,192-token context. Rates are emitted tokens/s.
+
+| Prompt | Before `fd05074` | `fa40a9f` | Tokens per round |
+| --- | ---: | ---: | ---: |
+| code-high | 97.2 | 116.1 | 4.06 |
+| code-low | 81.0 | 101.2 | 3.49 |
+| math-high | 125.9 | 175.1 | 6.22 |
+| math-low | 116.4 | 142.5 | 4.98 |
+| prose-high | 71.5 | 81.5 | 2.73 |
+| prose-low | 68.1 | 79.9 | 2.73 |
+
+A round reads the target's 14.9 GB of weights once and the drafter's 1.88 GB once, about 22.5 ms at the rates decode reaches (about 220 tokens/s at five tokens per round). It now takes about 34.7 ms: drafting 6.8 ms (5.9 ms per run) and verification 27.4 ms. `CITRON_PROFILE_VERIFY_WIDTH=8` times one width's dispatches (plain `CITRON_PROFILE` times decode). Per sliding-window layer at width 8, verification went from 593 to about 530 us.
+
+- `fd05074` projects verification windows and the drafter's block with `muse_verify_int8`, which reads each weight once for up to 16 rows. `tile_prompt` reread every token's activations for each weight row and, at 16 rows, read the weights twice. Streaming 16 layers (`diagnostics/bench-muse-matrix` with `LAYERS=16`; a single tensor stays in the 96 MB Infinity Cache), `ffn_down` for 16 rows takes 116 us against 298 us, and decode's one-row `tile_matvec` 100 us. Its workgroups read whole cache lines: waves take alternate pairs of groups, and lane halves load one group each and swap.
+- `53260e2` loads prompt attention's queries at once instead of a load and a store per iteration (verification attention per layer 44 to 24 us).
+- `76eeb83` runs the fused norm units in verification rows, with bit-identical results.
+- `fa40a9f` injects the prompt tail's features in a mode without the block forecast (1.4 full drafter runs per round to one).
+
+Next: verification projections at 16 rows read about 640 GB/s against 750 for decode, and the drafter's run (5.9 ms) is about twice its weight reads.
+
 ## Muse Glimmer 1.5 prefill on the RX 7900 XTX
 
 Branch `muse-glimmer` at `3d2250d`, INT4 Q4_K checkpoint (15.69 GB), the model's own data types (int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V, 4-bit full-attention K/V), batch 512, greedy, one run each with `diagnostics/muse-completion MODEL PROMPT 1`.
