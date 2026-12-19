@@ -36,7 +36,12 @@ module Citron
     # The kernel name ("op N" for generic ops), plus the weight it reads
     # without its layer prefix.
     def component_label(kernel, words, scalar)
-      @component_names ||= @weights.values.to_h { |offset, t, _| [offset, t.name.sub(/\Ablk\.\d+\./, '').delete_suffix('.weight')] }
+      @component_names ||= begin
+        names = @weights.values.to_h { |offset, t, _| [offset, t.name.sub(/\Ablk\.\d+\./, '').delete_suffix('.weight')] }
+        # The drafter keeps the target's output head apart from its weights.
+        names[@head.first] = 'output' if defined?(@head) && @head
+        names
+      end
       key = @prompt_kernels.key(kernel)
       name = key&.first || (scalar ? KERNELS.fetch(kernel, 'projection') : "kernel #{kernel}")
       if scalar && kernel.zero?
