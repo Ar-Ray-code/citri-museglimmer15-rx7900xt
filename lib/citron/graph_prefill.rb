@@ -216,11 +216,18 @@ module Citron
     # (generic or fused; :direct entries carry packed verification rows).
     def lifetimes(ops, owner)
       spans = {}
+      # An op without a barrier after it (unjoined) still runs during the
+      # ops up to the next one with a barrier: its operands stay live until
+      # then, so that those ops' outputs do not take their memory.
+      joined_at = Array.new(ops.size)
+      (ops.size-1).downto(0) { |i| joined_at[i] = ops[i][3] && i+1 < ops.size ? joined_at[i+1] : i }
       ops.each_with_index do |(kernel, _, args), index|
         words = kernel == :direct ? args[1].unpack('L*') : temporary_operands(kernel,args)
+        last = joined_at[index]
         words.each do |word|
           if (base_addr = owner.call(word))
-            (spans[base_addr] ||= [index,index])[1] = index
+            span = (spans[base_addr] ||= [index,index])
+            span[1] = [span[1], last].max
           end
         end
         next if kernel == :direct

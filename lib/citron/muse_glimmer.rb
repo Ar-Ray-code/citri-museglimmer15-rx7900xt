@@ -75,6 +75,7 @@ module Citron
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
       @peak_of = {}
+      @unjoined_ops = @dispatches.select { |kernel, _, _, unjoined| kernel == 0 && unjoined }.to_h { |_, _, a| [a.object_id, true] }
       super
       return if ENV['CITRON_JOIN_ALL'] == '1'
       @prompt_dispatches.each_cons(2) do |a, b|
@@ -261,7 +262,12 @@ module Citron
         args[3] = blocks if blocks
         @redirected_stats = nil
       end
+      before = @prompt_dispatches.size
       super
+      # Ops decode runs without a barrier after them (the V cache write and
+      # the query rotation, whose outputs the next ops do not read) run so in
+      # prompt schedules too.
+      @prompt_dispatches.last[4] = true if @unjoined_ops&.key?(args.object_id) && @prompt_dispatches.size == before+1
     end
 
     # Matrix prompt attention covers a sliding-window ring in one split and
