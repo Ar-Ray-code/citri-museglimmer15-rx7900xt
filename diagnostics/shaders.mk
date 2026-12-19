@@ -6,7 +6,7 @@ DIAGNOSTIC_SHADERS = decode f32_matvec iq4_xs_matvec moe \
     qwen4_expert_down_packed qwen4_expert_fused qwen4_expert_gate qwen4_expert_merge \
     qwen4_expert_serial qwen4_expert_tile8 qwen4_ffn_down_grouped qwen4_ffn_gate_expert_major \
     qwen4_ffn_gate_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_stream qwen4_routed_prompt \
-    read_bandwidth
+    read_bandwidth matrix_peak
 # These experimental scalar kernels may be recorded into a wide prefill graph.
 EXPERIMENTAL_GRAPH_SHADERS = $(filter qwen4_control_% qwen4_expert_% qwen4_ffn_%,$(filter-out qwen4_expert_tile8,$(DIAGNOSTIC_SHADERS)))
 diagnostics: $(addprefix build/workspace/,$(addsuffix .spv,$(EXPERIMENTAL_GRAPH_SHADERS)))
@@ -31,6 +31,9 @@ build/decode.spv: shaders/token_dispatch.glsl
 
 build/read_bandwidth.spv: diagnostics/shaders/read_bandwidth.comp | build
 	glslc -Ishaders --target-env=vulkan1.3 -O $< -o $@
+
+build/matrix_peak.spv: diagnostics/shaders/matrix_peak.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/qwen4_ffn_gate_stream.spv: shaders/qwen4_ffn_gate.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc -Ishaders --target-env=vulkan1.3 -O -DSTREAM_GATE $< -o $@
