@@ -29,9 +29,11 @@
 //
 // SWIGLU: tile rows 0..7 are gate rows (weights a) and 8..15 the same up
 // rows (weights b), so that a lane holds both values of an output; the
-// workgroup writes silu(gate)*up for 8 rows and, per token, their sum of
-// squares and absolute maximum (p.stats, p.stats_stride words per token),
-// which op 30 reduces as blocks of eight.
+// workgroup writes silu(gate)*up for 8 rows and raises token t's absolute
+// maximum in slot g%64 of its 64 (float bits at p.stats+64t+slot) with an
+// atomic maximum, exact in any order for non-negative floats; the slots
+// spread the atomics. Otherwise a nonzero p.stats holds such maxima, which
+// the first workgroup clears for the next use.
 #ifndef KSPLIT
 #define KSPLIT 8
 #endif
@@ -142,6 +144,9 @@ void main() {
     [[unroll]] for(uint i=0;i<8;i++) reduced[wave*256+(2*i+lane/16)*16+lane%16]=floatBitsToUint(acc[i]);
     barrier();
     if(wave!=0) return;
+#ifndef SWIGLU
+    if(p.stats!=0 && gl_WorkGroupID.x==0) for(uint i=lane;i<64*p.tokens;i+=32) w[p.stats+i]=0;
+#endif
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
     uint c=lane%16;
     float xs=uintBitsToFloat(w[p.qx+c*blocks*10]);
@@ -153,22 +158,16 @@ void main() {
         v[i]=sum*xs+poison;
     }
 #ifdef SWIGLU
-    float ss=0, peak=0;
+    float peak=0;
     [[unroll]] for(uint i=0;i<4;i++) {
         float gate=v[i], up=v[i+4];
         float h=gate/(1.0+exp(-gate))*up;
         uint out_row=gl_WorkGroupID.x*8+2*i+lane/16;
         if(c<p.tokens) w[p.outvec+c*p.rows+out_row]=floatBitsToUint(h);
-        ss+=h*h;
         peak=max(peak,abs(h));
     }
-    ss+=subgroupShuffleXor(ss,16);
     peak=max(peak,subgroupShuffleXor(peak,16));
-    if(lane<16 && c<p.tokens) {
-        uint at=p.stats+c*p.stats_stride+2*gl_WorkGroupID.x;
-        w[at]=floatBitsToUint(ss);
-        w[at+1]=floatBitsToUint(peak);
-    }
+    if(lane<16 && c<p.tokens) atomicMax(w[p.stats+64*c+gl_WorkGroupID.x%64],floatBitsToUint(peak));
 #else
     [[unroll]] for(uint i=0;i<8;i++) {
         uint out_row=gl_WorkGroupID.x*16+2*i+lane/16;

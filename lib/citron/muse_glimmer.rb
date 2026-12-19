@@ -74,6 +74,7 @@ module Citron
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
+      @peak_of = {}
       super
       return if ENV['CITRON_JOIN_ALL'] == '1'
       @prompt_dispatches.each_cons(2) do |a, b|
@@ -130,7 +131,7 @@ module Citron
     # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
     # Op 10 reads the residual, the weighted branch and the branch's RMS
     # factor; the head ops read and write their own rows.
-    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5], 33 => [1,2,3,5,6,10],
+    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 34 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5], 33 => [1,2,3,5,6,10],
                     28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
@@ -213,6 +214,7 @@ module Citron
       params = args.dup
       params[12] = @batch
       if second.zero?
+        params[10] = @peak_of.fetch(args[1], 0)
         @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, 0]), params.pack('L16'), rows/16, 1]
         return
       end
@@ -221,11 +223,14 @@ module Citron
       stats_op = at && sequence[at+1..].find { |k, _, a| k.is_a?(Integer) && k.zero? && a[1] == args[2] }
       stats_op = nil unless stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
       raise 'expected the quantization statistics of the SwiGLU output' unless stats_op
-      # Its statistics come in blocks of eight rows.
-      stats = @verify_stats.fetch(rows)
-      params[10], params[11] = stats, @strides.fetch(stats)
+      # The quantization after it (no norm) needs only each token's absolute
+      # maximum, which the workgroups combine with an atomic maximum; op 34
+      # then quantizes from it, and the projection that reads the result
+      # clears it for the next layer.
+      peaks = @verify_peaks.fetch(rows)
+      params[10] = peaks
       @prompt_dispatches << [prompt_kernel('muse_verify_swiglu', [first, 0]), params.pack('L16'), rows/8, 1]
-      @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats, rows/8]
+      @fused_stats[stats_op[2].object_id] = [stats_op[2][6], peaks, :peak]
     end
 
     def prompt_op(kernel, groups, args, first, count)
@@ -234,6 +239,13 @@ module Citron
       # op 27.
       if kernel.zero? && args[0] == 33
         x, b, factor, norm_weight, stats, qx, blocks, eps, width, scale = args[1, 10]
+        if @redirected_stats&.first == stats && @redirected_stats.last == :peak
+          peaks = @redirected_stats[1]
+          @redirected_stats = nil
+          @peak_of[qx] = peaks
+          prompt_op(0, groups, [34, x, b, factor, norm_weight, peaks, qx] + [0]*9, first, count)
+          return
+        end
         prompt_op(0, 1, [30, stats, scale, blocks, eps, width] + [0]*10, first, count)
         prompt_op(0, groups, [27, x, b, factor, norm_weight, scale, qx] + [0]*9, first, count)
         return
@@ -274,6 +286,7 @@ module Citron
       @gate_up_rows = {}
       @swiglu_stats = {}
       @verify_stats = {}
+      @verify_peaks = {}
       @prompt_partials = {}
       @dispatches.each do |kernel, _, args|
         next unless kernel.is_a?(Integer)
@@ -292,6 +305,8 @@ module Citron
           @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
           @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
           @verify_stats[rows] ||= reserve(rows/4*@batch).tap { |b| @strides[b] = rows/4 }
+          # Zero at setup; muse_verify_int8 clears them after each use.
+          @verify_peaks[rows] ||= reserve(64*@batch).tap { |b| @strides[b] = 64; @zero << [b, 64*@batch] }
         end
       end
     end
