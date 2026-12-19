@@ -1,15 +1,15 @@
 # Citron for Muse Glimmer
 
-Citron runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX, with Meta's DFlash2 drafter and the model's vision projector. With the drafter it decoded **139.0 tokens/s** on average over [six short questions](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) (83.1 to 200.7), against 46.2 tokens/s for plain decoding.
+Citron runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX, with Meta's DFlash2 drafter and the model's vision projector. On [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **143.24 tokens/s** with DFlash2 on Python and **103.71** on English.
 
-| Measurement | Tokens/s |
-| --- | ---: |
-| Plain decode, 2,000-token context | 46.2 |
-| DFlash2 decode, six short questions (average) | 139.0 |
-| Prefill, 18,619-token prompt | 1,253 |
-| Prefill, 92,857-token prompt | 1,052 |
+Throughput in tokens/s with the frozen 65,024-token prompts (59,253 Muse Glimmer tokens) in the default 256K window.
 
-[Build and use](benchmark-muse-glimmer.md#build-and-use) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
+| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
+| --- | ---: | ---: | ---: | ---: |
+| English | 1,154.3 | 42.90 | 1,148.6 | 103.71 |
+| Python | 1,145.3 | 42.92 | 1,147.5 | 143.24 |
+
+[Build and use](benchmark-muse-glimmer.md#build-and-use) · [Benchmarks](benchmark-muse-glimmer.md#stratas-frozen-prompts) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
 
 - Add `--draft` with the DFlash2 drafter for speculative decoding.
 - The server (`--listen`) renders chats with the model's own template, returns its reasoning and tool calls, and keeps sessions in the prompt cache.

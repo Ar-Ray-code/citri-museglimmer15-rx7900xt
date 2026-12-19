@@ -20,6 +20,29 @@ bin/citron --listen 127.0.0.1:8080 --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
 - With `--mmproj`, an image part becomes its embeddings between `<|image_start|>` and `<|image_end|>`, as llama.cpp's mtmd places Muse Glimmer images, at consecutive positions.
 - `--langfix` and `--looped` are Qwen4 adapters and are rejected. Adaptive DFlash2 verification (`--dflash2-adaptive`) is not offered: verification costs nearly the same at every width (21.7 ms for one row, 24.0 ms for eight at 2,000 positions), and on the six prompts below it moved the average from 136.2 to 137.7 tokens/s while changing every output.
 
+## Strata's frozen prompts
+
+The README's figures, at `7253c99`: each fresh process received one of [Strata's frozen 65,024-token trial-zero prompts](benchmark.md#reproduce-the-iq3_xxs-results) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes.
+
+| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| English | 1,154.3 | 42.90 | 1,148.6 | 103.71 | 3.27 |
+| Python | 1,145.3 | 42.92 | 1,147.5 | 143.24 | 4.55 |
+
+To reproduce, prepare `build/verifier/strata-english.prompt` and `strata-code.prompt` as in [benchmark.md](benchmark.md#reproduce-the-iq3_xxs-results), set `model` and `draft_gguf` to the Muse Glimmer target and drafter, and run:
+
+```sh
+for kind in english code; do
+    ruby -Ilib -rcitron/muse_sampling -rcitron/gguf -e '
+      text = File.binread(ARGV[1]).force_encoding("UTF-8")[/<\|im_start\|>user\n(.*)<\|im_end\|>\n<\|im_start\|>assistant/m, 1]
+      print Citron::MuseSampling.new(model: Citron::GGUF.new(ARGV[0]), reasoning: "low").format_prompt(text)
+    ' "$model" "build/verifier/strata-$kind.prompt" > "build/verifier/muse-strata-$kind.prompt" || exit 1
+    prompt=build/verifier/muse-strata-$kind.prompt
+    bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-ordinary"
+    bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-dflash"
+done
+```
+
 ## The server
 
 With the drafter, the projector and the default 262,144-token context, the server used 22.8 GiB of VRAM. A short chat decoded at 202 tokens/s and an image question at 136. A 93,008-token document question prefilled at 1,014 tokens/s (the CLI reaches 1,025 on the same prompt, with or without the drafter) and decoded at 148. The follow-up turn reused 93,094 cached tokens and processed the new turn in 131 ms. A raw completion matched the CLI's greedy output byte for byte from a fresh session, from the cache, and after another session had parked it, with RAM and with file checkpoints; without the drafter it matched the CLI's plain decode.
