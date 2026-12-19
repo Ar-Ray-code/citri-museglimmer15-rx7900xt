@@ -2,6 +2,12 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Binary16 arithmetic rounds to nearest even and keeps subnormals, so a
+// binary16 product is half_round's rounding of the exact product.
+spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4467], 4462, 16);
+spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4464], 4459, 16);
 // Projection of up to TOKENS token rows by compact Q4_K weights with
 // decode's access pattern and arithmetic: lane l of a wave takes block l of
 // each 32-block chunk of a row, so each load reads a whole line of the
@@ -96,7 +102,9 @@ void main() {
                 n=(extra>>4)|((s>>6)<<4);
                 s=(extra&15)|((((meta_raw[m][r][1]>>sh)&255)>>6)<<4);
             }
-            block[m][r].factors=half_round(unpackHalf2x16(meta_raw[m][r][0])*vec2(s,-int(n)));
+            // half_round(d*vec2(s,-n)) as one binary16 product (the codes
+            // are exact in binary16).
+            block[m][r].factors=vec2(unpackFloat2x16(meta_raw[m][r][0])*f16vec2(float16_t(s),-float16_t(n)));
             [[unroll]] for(uint j=0;j<8;j++) block[m][r].codes[j]=(codes_raw[m][r][j/2]>>(4*(j%2)))&0x0f0f0f0fu;
         }
         FETCH(k+1)
