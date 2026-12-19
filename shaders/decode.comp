@@ -4,6 +4,11 @@
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
+#ifdef MUSE
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
@@ -419,6 +424,100 @@ void block_convolution() {
     if(p.f!=0) v+=readf(p.f+idx);
     put(p.d+idx,v);
 }
+float max64(float x) {
+    scratch[lane]=x;
+    barrier();
+    for(uint s=32;s>0;s/=2) {
+        if(lane<s) scratch[lane]=max(scratch[lane],scratch[lane+s]);
+        barrier();
+    }
+    float peak=scratch[0];
+    barrier();
+    return peak;
+}
+// Round to FP16 precision with ties to even (packHalf2x16 may round otherwise).
+float half_rtne(float v) {
+    uint bits=floatBitsToUint(v);
+    float n=uintBitsToFloat((bits+4095u+((bits>>13)&1u))&0xffffe000u);
+    if(abs(n)>65504.0) n=sign(v)*uintBitsToFloat(0x7f800000u);
+    if(abs(v)<1.0/16384.0) n=roundEven(v*16777216.0)*(1.0/16777216.0);
+    return n;
+}
+// Model-specified quantization (the INT4 checkpoint's QAT spec). Activations
+// into projections: int8, symmetric, one FP16 scale per token, amax/127,
+// round to nearest even, clamp to +-127. The Q8 block layout repeats the
+// token's scale in each block. Op 26 writes per-block statistics of the
+// value x (+ branch * branch factor): the sum of squares and the absolute
+// maximum after an optional norm weight. Op 27 reduces them in every
+// workgroup and writes the Q8 blocks of x * weight * RMS factor (or of x
+// alone without a weight and epsilon).
+// 26: a x, b branch or 0, c branch factor word, d residual out or 0,
+//     e norm weight or 0, f statistics (two words per block).
+// 27: a x, b branch or 0, c branch factor word, d norm weight or 0,
+//     e statistics, f Q8 out, g blocks, h epsilon (0: no norm), i width.
+float quantized_value(uint i) {
+    float v=readf(p.a+i);
+    if(p.b!=0) v+=readf(p.b+i)*readf(p.c);
+    return v;
+}
+void quant_stats() {
+    uint i=row*64+lane;
+    float v=quantized_value(i);
+    if(p.d!=0) put(p.d+i,v);
+    float y=p.e!=0 ? v*readf(p.e+i) : v;
+    float ss=subgroupClusteredAdd(v*v,32), peak=subgroupClusteredMax(abs(y),32);
+    if(lane%32==0) { put(p.f+2*(i/32),ss); put(p.f+2*(i/32)+1,peak); }
+}
+void quantize_token() {
+    float total=0, peak=0;
+    for(uint j=lane;j<p.g;j+=64) { total+=readf(p.e+2*j); peak=max(peak,readf(p.e+2*j+1)); }
+    total=sum64(total);
+    peak=max64(peak);
+    float inverse=p.h!=0 ? inversesqrt(total/float(p.i)+uintBitsToFloat(p.h)) : 1.0;
+    float scale=half_rtne(max(inverse*peak/127.0,1.0/16777216.0));
+    uint i=row*64+lane;
+    float y=quantized_value(i)*(p.d!=0 ? readf(p.d+i) : 1.0)*inverse;
+    int code=clamp(int(roundEven(y/scale)),-127,127);
+    int sum=subgroupClusteredAdd(code,32);
+    uint q=p.f+(i/32)*10, bits=uint(code)&255u;
+    uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+    if(lane%32==0) { put(q,scale); w[q+9]=uint(sum); }
+    if(lane%4==0) w[q+1+(lane%32)/4]=packed;
+}
+// Sliding-window K/V: BF16 with ties to even, two values per word.
+// a vector, b cache, c position word, d words per position, e ring length.
+void cache_bf16() {
+#ifdef PROMPT
+    if(token>0 && w[p.c]==w[p.c-1]) return;
+#endif
+    uint i=row*64+lane;
+    if(i>=p.d) return;
+    uvec2 bits=floatBitsToUint(vec2(readf(p.a+2*i),readf(p.a+2*i+1)));
+    bits=(bits+0x7fffu+((bits>>16)&1u))>>16;
+    w[p.b+(w[p.c]%p.e)*p.d+i]=bits.x|(bits.y<<16);
+}
+// Full-attention K/V: 4-bit asymmetric groups of 32 channels, FP16 scale
+// and fractional offset (span/15, low/scale), codes rtne(x/scale - offset)
+// in 0..15; five words per group. Two groups per workgroup.
+// a vector, b cache, c position word, d groups per position.
+void cache_q4() {
+#ifdef PROMPT
+    if(token>0 && w[p.c]==w[p.c-1]) return;
+#endif
+    uint group=row*2+lane/32, at=group*32+lane%32;
+    if(group>=p.d) return;
+    float x=readf(p.a+at);
+    float low=-subgroupClusteredMax(-x,32), high=subgroupClusteredMax(x,32);
+    float span=high-low>0.0 ? high-low : abs(high);
+    float scale=half_rtne(max(span/15.0,1.0/16777216.0));
+    float offset=half_rtne(low/scale);
+    uint code=uint(clamp(roundEven(x/scale-offset),0.0,15.0));
+    uint nibble=code<<(4*(lane%8));
+    nibble|=subgroupShuffleXor(nibble,1); nibble|=subgroupShuffleXor(nibble,2); nibble|=subgroupShuffleXor(nibble,4);
+    uint base=p.b+(w[p.c]*p.d+group)*5;
+    if(lane%32==0) w[base]=packHalf2x16(vec2(scale,offset));
+    if(lane%8==0) w[base+1+(lane%32)/8]=nibble;
+}
 // Each recent token occurs in exactly one lane. Apply the penalties before
 // the top-k reduction.
 void penalize() {
@@ -465,6 +564,10 @@ void execute_token() {
 #ifdef MUSE
     case 23: softcap(); break;
     case 24: block_convolution(); break;
+    case 26: quant_stats(); break;
+    case 27: quantize_token(); break;
+    case 28: cache_bf16(); break;
+    case 29: cache_q4(); break;
     case 32: top_candidates(); break;
     case 42: penalize(); break;
 #endif

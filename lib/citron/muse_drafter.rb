@@ -78,7 +78,7 @@ module Citron
       @caches[layer] ||= begin
         blocks = meta('attention.head_count_kv') * meta('attention.key_length') / 32
         ring = meta('attention.sliding_window') + RING_EXTRA
-        [reserve(ring*blocks*9), reserve(ring*blocks*9), blocks, ring]
+        [reserve(ring*blocks*16), reserve(ring*blocks*16), blocks, ring]
       end
     end
 
@@ -91,8 +91,9 @@ module Citron
 
     def write_kv(layer, k, v, position)
       kc, vc, blocks, ring = caches(layer)
-      record(0, blocks, 6, v, vc, position, blocks, ring)
-      record(0, blocks, 6, rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position), kc, position, blocks, ring)
+      # BF16 rings, as the target's sliding-window layers keep them.
+      record(0, (blocks*16+63)/64, 28, v, vc, position, blocks*16, ring)
+      record(0, (blocks*16+63)/64, 28, rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position), kc, position, blocks*16, ring)
     end
 
     # Committed rows' target features become each layer's context K/V.
@@ -101,7 +102,7 @@ module Citron
       @inject_position = alloc(1)
       @anchor = alloc(1)
       @layer = nil
-      g = prepared_norm(matrix('fc', @features), 'enc.output_norm', rms_eps).first
+      g = input_norm(matrix('fc', @features), nil, 'enc.output_norm').last
       LAYERS.times do |layer|
         @layer = layer
         write_kv(layer, matrix('attn_k', g), matrix('attn_v', g), @inject_position)
@@ -156,12 +157,13 @@ module Citron
     # projects block rows 1 to 8 in one eight-row pass.
     def lattice(x)
       @layer = nil
-      y = prepared_norm(x, 'output_norm', rms_eps).first
-      gate = matrix('selector_hidden', y)
+      y = input_norm(x, nil, 'output_norm').last
+      # The BF16 selector projection reads FP32 inputs.
+      gate = matrix('selector_hidden', norm(x, 'output_norm', @emb))
       offset, t, = weight('output.weight')
       cols, = t.dims
       logits = reserve(8*@vocab)
-      params = [y+cols, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, normalizer(y)+1, @table_offset, @vocab]
+      params = [y+10*cols/32, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab]
       direct_variant('tile_prompt', [projection_format(t), 0], params, @vocab/4, 1)
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
       rows = PROPOSALS

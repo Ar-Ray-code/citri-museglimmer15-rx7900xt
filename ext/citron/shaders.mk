@@ -125,12 +125,12 @@ all: build/decode_muse.spv
 build/decode_muse.spv: shaders/decode.comp shaders/sampling_ops.glsl shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
 
-all: build/prepare_muse.spv build/muse_attention.spv
+all: build/muse_attention.spv
 
 build/muse_attention.spv: shaders/muse_attention.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-all: build/decode_muse_prompt.spv build/prepare_muse_prompt.spv build/muse_attention_prompt.spv build/muse_prompt_attention.spv
+all: build/decode_muse_prompt.spv build/muse_attention_prompt.spv build/muse_prompt_attention.spv
 
 build/muse_prompt_attention.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -146,14 +146,10 @@ build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp | build
 build/decode_muse_prompt.spv: shaders/decode.comp shaders/sampling_ops.glsl shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DMUSE -DPROMPT -O $< -o $@
 
-build/prepare_muse_prompt.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
-	glslc --target-env=vulkan1.3 -DMUSE -DPROMPT -O $< -o $@
 
 build/muse_attention_prompt.spv: shaders/muse_attention.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
 
-build/prepare_muse.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
-	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
 
 all: build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv build/qwen4_router8_prompt.spv build/qwen4_norm_prepare.spv
 

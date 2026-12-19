@@ -24,9 +24,16 @@ shared float queries[HEADS*DIM];
 shared float scores[HEADS][32];
 shared float running_max[HEADS], running_sum[HEADS], rescale[HEADS];
 
+// Sliding-window caches (ring != 0) hold BF16 pairs; full caches hold 4-bit
+// groups of 32: an FP16 scale and offset, then eight codes per word.
 float cached(uint base,uint at) {
-    uint block=base+(at/32)*9;
-    return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
+    if(p.ring!=0) {
+        uint word=w[base+at/2];
+        return uintBitsToFloat((at%2)==0 ? word<<16 : word&0xffff0000u);
+    }
+    uint block=base+(at/32)*5;
+    vec2 factors=unpackHalf2x16(w[block]);
+    return (float((w[block+1+(at%32)/8]>>(4*(at%8)))&15u)+factors.y)*factors.x;
 }
 
 void execute_token() {

@@ -87,7 +87,7 @@ module Citron
     end
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
-      paths = [decode_shader, attention_shader, prepare_shader].map { |k| shader_path(k) }
+      paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
         name = Compute.device_name(ctx).to_s
@@ -261,7 +261,6 @@ module Citron
     def projection_format(tensor) = tile_formats.fetch(tensor.type, [1]).first
     def extra_transfer_ranges = []
     def attention_shader = 'attention_tile'
-    def prepare_shader = 'prepare'
     def attention_selection(_x) = [0, @position, @capacity]
     # The words a rotary op reads its position from: the slot, unless a model
     # gives rotary positions of their own.
@@ -321,11 +320,7 @@ module Citron
       offset, t = first
       cols, rows = t.dims
       raise 'unsupported projection dimensions' unless cols % 256 == 0 && rows % 4 == 0 && rows/4 <= 65535
-      qx = @quantized[x] ||= begin
-        dest = alloc(10 * cols / 32)
-        record(2, cols / 32, x, 0, 0, 0, 0, dest, 0)
-        dest
-      end
+      qx = @quantized[x] ||= quantize_input(x, cols)
       other = 0
       formats = [projection_format(t), 0]
       if second
@@ -335,12 +330,16 @@ module Citron
       end
       kernel, groups = projection_layout(cols, rows, *formats)
       y = alloc(rows)
-      record(kernel, groups, x, qx, y, cols, offset, other, residual, normalizer(x), @table_offset, rows, *extra)
+      record(kernel, groups, x, qx, y, cols, offset, other, residual, 0, @table_offset, rows, *extra)
       y
     end
 
-    # The address of a common RMS factor the projection applies after its dot product.
-    def normalizer(_x) = 0
+    # Q8 blocks of a projection input, each with its own scale.
+    def quantize_input(x, cols)
+      dest = alloc(10 * cols / 32)
+      record(2, cols / 32, x, 0, 0, 0, 0, dest, 0)
+      dest
+    end
 
     def matrix(name, x)
       fused_projection(x, weight(name + '.weight'))

@@ -94,7 +94,6 @@ module Citron
     end
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
-    def prepare_shader = 'prepare_muse'
     def tile_formats = TILES
     WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_prompt_attention muse_prompt_attention4].freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
@@ -103,20 +102,19 @@ module Citron
     def prompt_attention_kernel = 'muse_prompt_attention'
     def noncausal? = false
 
-    PROMPT_SHADERS = %w[decode_muse_prompt muse_attention_prompt prepare_muse_prompt].freeze
+    PROMPT_SHADERS = %w[decode_muse_prompt muse_attention_prompt prepare_prompt].freeze
     def prompt_shader(kernel) = PROMPT_SHADERS.fetch(kernel)
 
     # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
     # Op 10 reads the residual, the weighted branch and the branch's RMS
     # factor; the head ops read and write their own rows.
-    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 32 => [1,2], 42 => [1,2] }.freeze
+    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6],
+                    28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
-    # Attention advances q, the partials and the position. A prepare that adds
-    # a normalized branch also advances the branch's RMS factor.
+    # Attention advances q, the partials and the position.
     def prompt_fields(kernel, args)
       return [0,3,4] if kernel == 1
-      return super + [8] if kernel == 2 && !args[8].zero?
       super
     end
 
@@ -237,31 +235,38 @@ module Citron
       arena[@ones*4, @emb*4] = [1.0].pack('e') * @emb if @ones
     end
 
-    def normalizer(x) = (@normalizer ||= {}).fetch(x, 0)
-
-    # Block sums of squares and the weighted, quantized input run in
-    # parallel. The projections apply the common RMS factor afterwards.
-    def prepared_norm(x, name, eps)
+    # A branch normalized with its weight for the residual stream: block sums
+    # of squares in parallel, then one RMS factor. Returns [weighted, factor].
+    def branch_norm(x, name)
       blocks = @emb / 32
       weighted, qx, sums, inv = alloc(@emb), alloc(10 * blocks), alloc(blocks), alloc(1)
       record(2, blocks, x, 0, 0, weight(name + '.weight').first, weighted, qx, sums)
-      record(0, 1, 12, sums, inv, blocks, @emb, bits(eps))
-      @quantized[weighted] = qx
-      (@normalizer ||= {})[weighted] = inv
+      record(0, 1, 12, sums, inv, blocks, @emb, bits(POST_NORM_EPS))
       [weighted, inv]
     end
 
-    # Add a normalized branch [weighted, inverse] to the residual stream
-    # while preparing the next norm's input. Returns [residual, weighted].
-    def add_and_norm(residual, branch, name)
-      return [residual, prepared_norm(residual, name, rms_eps).first] unless branch
+    # The model's activation quantization (int8, one scale per token) of a
+    # norm's output, after adding a normalized branch to the residual stream
+    # (op 26 statistics, op 27 quantization). Returns [residual, Q8 input];
+    # the Q8 input stands for the normalized vector in the projections.
+    def input_norm(x, branch, name)
       blocks = @emb / 32
-      h, weighted, qx, sums, inv = alloc(@emb), alloc(@emb), alloc(10 * blocks), alloc(blocks), alloc(1)
-      record(2, blocks, residual, branch.first, h, weight(name + '.weight').first, weighted, qx, sums, 0, branch.last)
-      record(0, 1, 12, sums, inv, blocks, @emb, @eps)
-      @quantized[weighted] = qx
-      (@normalizer ||= {})[weighted] = inv
-      [h, weighted]
+      h = branch ? alloc(@emb) : 0
+      stats, qx = alloc(2 * blocks), alloc(10 * blocks)
+      b, factor = branch || [0, 0]
+      norm_weight = weight(name + '.weight').first
+      record(0, (@emb + 63) / 64, 26, x, b, factor, h, norm_weight, stats)
+      record(0, (@emb + 63) / 64, 27, x, b, factor, norm_weight, stats, qx, blocks, @eps, @emb)
+      @quantized[qx] = qx
+      [branch ? h : x, qx]
+    end
+
+    # The model's activation quantization of a projection input.
+    def quantize_input(x, cols)
+      stats, qx = alloc(2 * cols / 32), alloc(10 * cols / 32)
+      record(0, (cols + 63) / 64, 26, x, 0, 0, 0, 0, stats)
+      record(0, (cols + 63) / 64, 27, x, 0, 0, 0, stats, qx, cols / 32, 0, cols)
+      qx
     end
 
     def add_normalized(residual, branch)
@@ -286,28 +291,35 @@ module Citron
     def build_layer(x, layer)
       @layer = layer
       x = embedding_norm(x) if layer.zero?
-      h, y = add_and_norm(x, @pending, 'attn_norm')
+      h, y = input_norm(x, @pending, 'attn_norm')
       layer_input(h, layer)
-      h, y = add_and_norm(h, prepared_norm(attention(y), 'post_attention_norm', POST_NORM_EPS), 'ffn_norm')
+      h, y = input_norm(h, branch_norm(attention(y), 'post_attention_norm'), 'ffn_norm')
       ffn = fused_projection(y, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
-      @pending = prepared_norm(matrix('ffn_down', ffn), 'post_ffw_norm', POST_NORM_EPS)
+      @pending = branch_norm(matrix('ffn_down', ffn), 'post_ffw_norm')
       return h unless layer == @last_layer
       @checkpoints[layer] = add_normalized(h, @pending)
     end
 
-    # A full cache keeps every position for prompt-cache transfers. A
-    # sliding-window cache is a ring of `ring` slots.
+    # The model's cache formats: sliding-window rings of `ring` slots hold
+    # BF16 (op 28); full caches hold 4-bit asymmetric groups of 32 channels,
+    # five words each (op 29), at every position for prompt-cache transfers.
     def write_attention_cache(vec, blocks, ring)
-      return super(vec, blocks, nil) if ring.zero?
-      cache = reserve(ring * blocks * 9)
-      record(0, blocks, 6, vec, cache, @position, blocks, ring)
+      if ring.zero?
+        cache = reserve(@capacity * blocks * 5)
+        @kv_layout << [cache, blocks * 5, 1]
+        record(0, (blocks + 1) / 2, 29, vec, cache, @position, blocks)
+      else
+        words = blocks * 16
+        cache = reserve(ring * words)
+        record(0, (words + 63) / 64, 28, vec, cache, @position, words, ring)
+      end
       cache
     end
 
     # The residual stream entering a layer, for subclasses that read it.
     def layer_input(h, layer); end
 
-    def head_input(x) = prepared_norm(x, 'output_norm', rms_eps).first
+    def head_input(x) = input_norm(x, nil, 'output_norm').last
     def rms_eps = meta('attention.layer_norm_rms_epsilon')
 
     def attention(x)

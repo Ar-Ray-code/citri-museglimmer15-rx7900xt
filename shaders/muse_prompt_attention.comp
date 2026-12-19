@@ -35,10 +35,6 @@ shared float scores[WAVES*16*KEYS];
 shared float16_t probs[WAVES*16*KEYS];
 shared float rescale[WAVES*16], row_index[256];
 
-float cached(uint base,uint at) {
-    uint block=base+(at/32)*9;
-    return unpackHalf2x16(w[block]).x*float(bitfieldExtract(int(w[block+1+(at%32)/4]),int(at%4)*8,8));
-}
 
 uint last, last_slot;
 bool visible(uint slot,uint pos) {
@@ -48,13 +44,33 @@ bool visible(uint slot,uint pos) {
     return p.ring==0 || pos-at<p.window;
 }
 
+// Each thread converts one group of 32 channels of one key or value: from
+// sixteen BF16 pairs in a sliding-window ring, or from a 4-bit group (FP16
+// scale and offset, then eight codes per word) in a full cache.
 void stage(uint slot0,uint kvhead,bool with_values) {
-    for(uint i=gl_LocalInvocationIndex;i<KEYS*DIM;i+=32*WAVES) {
-        uint slot=slot0+i/DIM;
-        uint at=(slot*p.kvheads+kvhead)*DIM+i%DIM;
+    const uint parts=DIM/32, per_side=KEYS*parts;
+    for(uint i=gl_LocalInvocationIndex;i<(with_values ? 2 : 1)*per_side;i+=32*WAVES) {
+        bool value=i>=per_side;
+        uint b=i%per_side, key=b/parts, part=b%parts, slot=slot0+key;
+        uint base=value ? p.v : p.k, at=key*DIM+part*32;
         bool live=slot<=last_slot;
-        keys[i]=float16_t(live ? cached(p.k,at) : 0.0);
-        if(with_values) vals[i]=float16_t(live ? cached(p.v,at) : 0.0);
+        uint group=(slot*p.kvheads+kvhead)*parts+part;
+        if(p.ring!=0) {
+            uint words[16];
+            [[unroll]] for(uint j=0;j<16;j++) words[j]=live ? w[base+group*16+j] : 0u;
+            [[unroll]] for(uint j=0;j<16;j++) {
+                float16_t lo=float16_t(uintBitsToFloat(words[j]<<16)), hi=float16_t(uintBitsToFloat(words[j]&0xffff0000u));
+                if(value) { vals[at+2*j]=lo; vals[at+2*j+1]=hi; } else { keys[at+2*j]=lo; keys[at+2*j+1]=hi; }
+            }
+        } else {
+            uint words[5];
+            [[unroll]] for(uint j=0;j<5;j++) words[j]=live ? w[base+group*5+j] : 0u;
+            vec2 factors=unpackHalf2x16(words[0]);
+            [[unroll]] for(uint j=0;j<32;j++) {
+                float16_t x=float16_t((float((words[1+j/8]>>(4*(j%8)))&15u)+factors.y)*factors.x);
+                if(value) vals[at+j]=x; else keys[at+j]=x;
+            }
+        }
     }
 }
 
