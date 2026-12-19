@@ -120,6 +120,11 @@ build/qwen4_ffn_%.spv: shaders/qwen4_ffn_%.comp shaders/tile_dot.glsl shaders/co
 build/tile_matvec.spv build/tile_prompt.spv build/qwen4_expert_prompt.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
 build/decode_qwen4.spv build/decode_qwen4_prompt.spv: shaders/wave_sum64.glsl
 
+all: build/decode_muse.spv
+
+build/decode_muse.spv: shaders/decode.comp shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
+	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
+
 all: build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv build/qwen4_router8_prompt.spv build/qwen4_norm_prepare.spv
 
 build/qwen4_router8_prompt.spv: shaders/qwen4_router_prompt.comp shaders/wave_sum64.glsl | build

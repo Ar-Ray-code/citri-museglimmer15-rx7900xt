@@ -1,0 +1,76 @@
+#!/usr/bin/env ruby
+# Greedy Muse Glimmer completion for bring-up: the prompt runs one token at a time.
+require_relative '../lib/citron/muse_glimmer'
+require_relative '../lib/citron/native'
+
+def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+def with_groups(groups, active = [], &work)
+  return yield(active) if active.size == groups.size
+  graph = groups.fetch(active.size)
+  previous = [active.last[1], active.last[0].output] unless active.empty?
+  graph.run(resident: true, previous: previous, readback: active.size+1 == groups.size) do |ctx, arena, device|
+    warn device if active.empty?
+    with_groups(groups, active + [[graph, ctx, arena]], &work)
+  end
+end
+
+# CITRON_LOGITS=PATH writes each prompt position's final logits as float32
+# rows, for comparison with diagnostics/reference-logits.
+abort "usage: #{$0} MODEL.gguf PROMPT.txt MAX_OUTPUT_TOKENS" unless ARGV.size == 3
+path, prompt, limit = ARGV
+limit = Integer(limit)
+dump = ENV['CITRON_LOGITS'] && File.open(ENV['CITRON_LOGITS'], 'wb')
+start = clock
+model = Citron::GGUF.new(path)
+abort 'expected muse-glimmer' unless model.metadata['general.architecture'] == 'muse-glimmer'
+vocab = Citron::Vocab.open(path)
+rows = Citron::Weights::MappedRows.new(path, model.tensors.fetch('token_embd.weight'))
+begin
+  ids = Citron::Vocab.tokens(vocab, File.binread(prompt))
+  capacity = ids.size + limit
+  graphs = Citron::MuseGlimmer.groups(model, capacity, greedy: !dump)
+  scale, cap = %w[logit_scale final_logit_softcapping].map { |k| model.metadata.fetch("muse-glimmer.#{k}") }
+  vocab_size = model.tensors.fetch('output.weight').dims.last
+  with_groups(graphs) do |active|
+    chain = active.map { |_, ctx, _| ctx }
+    ready = clock
+    warn 'ready after %.3f s, %d prompt tokens' % [ready-start, ids.size]
+    first_graph, _, first_arena = active.first
+    generated = pos = 0
+    first = last = nil
+    id = ids[0]
+    STDOUT.binmode
+    loop do
+      rows.gather([id]) { |bytes| first_arena.pointer(first_graph.input*4, bytes) }
+      position = [pos].pack('L<')
+      active.each { |graph, _, arena| arena[graph.position*4, 4] = position }
+      pos += 1
+      Citron::Compute.check(Citron::Compute.run_chain(chain, dump || pos >= ids.size ? active.size : active.size-1, 0))
+      if dump
+        logits = active.last.last[graphs.last.output*4, vocab_size*4].unpack('e*')
+        dump.write(logits.map { |x| cap*Math.tanh(x*scale/cap) }.pack('e*'))
+        break if pos == ids.size
+      end
+      if pos < ids.size
+        id = ids[pos]
+        next
+      end
+      id = active.last.last[graphs.last.output*4, 4].unpack1('L<')
+      break if Citron::Vocab.eog?(vocab, id)
+      STDOUT.write(Citron::Vocab.piece(vocab, id))
+      STDOUT.flush
+      last = clock
+      first ||= last
+      generated += 1
+      break if generated == limit
+    end
+    puts
+    warn 'prompt eval %d tokens in %.3f s' % [ids.size, first-ready] if first
+    warn 'decode %.2f tokens/s over %d tokens' % [(generated-1)/(last-first), generated] if generated > 1
+  end
+ensure
+  dump&.close
+  rows&.close
+  Citron::Vocab.close(vocab) if vocab
+end
