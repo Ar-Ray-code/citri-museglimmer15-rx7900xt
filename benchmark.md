@@ -23,51 +23,62 @@ A plain read kernel (each thread loads 4, 8 or 16 bytes per step, 256-thread wor
 
 Timestamps around each dispatch distort small ops. A dependent empty dispatch costs 0.6 us without them and 1.2-2 us with them, and the first op after a large projection shows 5-9 us because the timestamps charge it with the projection's drain; uninstrumented, an empty op after a 150 MB stream adds under 1 us. (The previous version of this section blamed evicted code and parameters; the same pipeline that had just run shows the same 5 us, so that was wrong.) Each component below is therefore the drop in uninstrumented time when its dispatches are removed from the schedule. The parts add up to the measured total, and removing every dispatch leaves the fixed host and submission cost.
 
-### Verification, width 8, 2,000 positions: 24.08 ms
+### Drafter fixes since `ce2f421`
 
-| Component | Measured | Floor at 885 GB/s | Limit |
-| --- | ---: | ---: | --- |
-| gate+up (`muse_verify_rows_swiglu8`, 7.78 GB) | 10.62 ms | 8.79 ms | load pattern and arithmetic (below) |
-| ffn_down (3.89 GB) | 5.24 ms | 4.39 ms | same |
-| Q, K, V and gate, overlapping (1.69 GB) | 2.54 ms | 1.91 ms | same, plus about 5 us per dispatch |
-| attn_output (0.80 GB) | 1.24 ms | 0.90 ms | same |
-| output head (0.76 GB) | 1.05 ms | 0.85 ms | same |
-| attention, 39 sliding + 13 full layers | 1.02 ms | | dependent latency |
-| norm units (3 per layer) | 0.85 ms | | dependent latency |
-| op 34, op 13, rotary, cache, input and head ops | 1.15 ms | | dependent latency |
-| host and submission (all dispatches removed) | 0.37 ms | | |
-| **Sum** | **24.07 ms** | **16.9 ms** | |
+As main's Qwen4 drafter does, the drafter now runs on the target's device and gathers the committed rows from the target's tap groups on the GPU (`af745ee`), and a forecast copies only the anchor's embedding and a few words. The eight head rows run on `muse_verify_rows8` instead of the sixteen-row `muse_verify_int8` (`f9c56c6`). A round's drafting fell from 6.6 to 4.6 ms (a drafter run 4.45 ms) and verification from 23.6 to 22.9 ms (no tap readback), with unchanged outputs: the six-prompt average rose from 125.5 (`587a3a3`) to 139.0 tokens/s.
 
-The projections run at 79% of the floor. Ablating `muse_verify_rows` on ffn_down (`diagnostics/bench-muse-matrix`, 16 layers rotated, less the 4 us share of its submission): a plain stream of the same bytes takes 85.6 us, the kernel's weight loads alone 89 us, with the activations staged 91 us, and the whole kernel 101 us. So the main loss is arithmetic that is not hidden behind the loads, about 11 us; SwiGLU's two interleaved matrices also lose about 14 us to their load pattern. Hypotheses tested and rejected: concurrent row streams (a workgroup's eight rows placed next to each other changed nothing), the width of each load (one 16-byte load per lane instead of four 4-byte ones changed nothing), and the grid's partial last round (launching one round of workgroups that loop over row groups is slower: 108 us with 554 workgroups, 117 us with 277). Fewer waves are slower, so the limit is how much load latency the resident waves hide: each wave uses 120 registers (12 waves per SIMD), prefetches one chunk, and spends about 300 vector instructions per chunk between its loads.
+### Per component at `1f66d1a`, 2,000 positions
 
-The small ops move almost no data. About 600 dependent dispatches per verification each pay a 0.6 us barrier plus their own serial latency, and memory is idle while they run.
+Each time is the drop in uninstrumented time when that component's dispatches are removed. Rates are the component's bytes over that time. Floors are the bytes at 885 GB/s. Plain decode and verification read the same 14.99 GB: 14.91 GB of target weights and 88 MB of K/V. A drafter run reads 2.42 GB.
 
-### Drafter at `ce2f421`: 4.60 ms on the GPU, about 2 ms more on the host per round
+| Component | Bytes | Plain decode | Verification, width 8 | Floor |
+| --- | ---: | ---: | ---: | ---: |
+| gate+up | 7.78 GB | 9.40 ms, 828 GB/s | 10.57 ms, 736 GB/s | 8.79 ms |
+| ffn_down | 3.89 GB | 5.05 ms, 769 GB/s | 5.24 ms, 741 GB/s | 4.39 ms |
+| Q, K, V, gate | 1.69 GB | 2.06 ms, 824 GB/s | 2.50 ms, 679 GB/s | 1.91 ms |
+| attn_output | 0.80 GB | 1.04 ms, 767 GB/s | 1.20 ms, 664 GB/s | 0.90 ms |
+| output head | 0.76 GB | 0.85 ms, 893 GB/s | 0.99 ms, 762 GB/s | 0.85 ms |
+| attention, 39 sliding + 13 full layers | 88 MB | 0.63 ms, 140 GB/s | 1.02 ms, 87 GB/s | 0.10 ms |
+| norm units, 3 per layer | | 0.54 ms | 0.79 ms | |
+| SwiGLU and input quantization | | 0.28 ms | 0.49 ms | |
+| other small ops (rotary, cache, Q/K norms, input and head ops) | | 0.31 ms | 0.88 ms | |
+| host and submission (all dispatches removed) | | 0.24 ms | 0.27 ms | |
+| sum of parts | | 20.39 ms | 23.96 ms | |
+| **measured** | 14.99 GB | **21.65 ms, 692 GB/s (46.2 tokens/s)** | **23.97 ms, 626 GB/s** | **16.95 ms** |
 
-| Component | Measured | Floor at 885 GB/s | Limit |
-| --- | ---: | ---: | --- |
-| output head (target's, 756 MB, 8 rows) | 1.15 ms | 0.86 ms | `muse_verify_int8` at 658 GB/s |
-| gate+up, 5 layers (748 MB, 16 rows) | 1.14 ms | 0.85 ms | `muse_verify_swiglu` at 656 GB/s |
-| ffn_down, 5 layers (374 MB) | 0.61 ms | 0.42 ms | 613 GB/s |
-| BF16 conv projections (222 MB) | 0.31 ms | 0.25 ms | 714 GB/s |
-| fc (125 MB), attn_output, Q/K/V | 0.40 ms | 0.40 ms | |
-| op 0 (norm, one workgroup for 16 rows) | 0.18 ms | | serial |
-| other small ops | 0.57 ms | | dependent latency |
-| submission, with a fixed 2.1 MB feature copy | 0.30 ms | | copies 16 rows whatever is committed |
-| **GPU run** | **4.60 ms** | **2.78 ms** | |
+The verification parts add up to its total. Plain decode's parts leave 1.26 ms that shows only when categories are removed together. Removing every projection at once saves 18.92 ms, against 18.39 ms for the five removed one by one. Removing every small op at once saves 2.30 ms, against 1.77 ms. Together with the host share, the two groups account for 21.46 ms of the 21.65. The likely cause is the cost of about 940 dependent dispatch boundaries (about 1.1 us each), but this is not verified.
 
-The host added about 1 ms of Ruby work per forecast (staging the rows' features and the inputs) and 0.75 ms to copy the committed rows' features from the verifier through the host.
+| Drafter run | Bytes | Measured | Rate | Floor |
+| --- | ---: | ---: | ---: | ---: |
+| output head, target's, 8 rows (`muse_verify_rows8`) | 756 MB | 1.05 ms | 723 GB/s | 0.85 ms |
+| gate+up, 5 layers, 16 rows (`muse_verify_swiglu`) | 748 MB | 1.15 ms | 650 GB/s | 0.84 ms |
+| ffn_down, 16 rows (`muse_verify_int8`) | 374 MB | 0.63 ms | 596 GB/s | 0.42 ms |
+| BF16 conv projections and selector (`muse_verify_f16`) | 225 MB | 0.34 ms | 660 GB/s | 0.25 ms |
+| fc, Q, K, V, attn_output (`muse_verify_int8`) | 316 MB | 0.66 ms | 482 GB/s | 0.36 ms |
+| op 0 (norm, one workgroup per row) | | 0.21 ms | | |
+| attention | | 0.21 ms | | |
+| feature gather, quantization, rotary, top 16 and selector | | 0.33 ms | | |
+| host and submission | | 0.07 ms | | |
+| **measured** (all projections together 3.73 ms, all small ops 0.65 ms) | 2.42 GB | **4.37 ms** | **554 GB/s** | **2.73 ms** |
 
-Since then, as main's Qwen4 drafter does, the drafter runs on the target's device and gathers the committed rows from the target's tap groups on the GPU (`af745ee`), and a forecast copies only the anchor's embedding and a few words. The eight head rows run on `muse_verify_rows8` instead of the sixteen-row `muse_verify_int8` (`f9c56c6`). A round's drafting fell from 6.6 to 4.6 ms (a drafter run 4.45 ms) and verification from 23.6 to 22.9 ms (no tap readback), with unchanged outputs: the six-prompt average rose from 125.5 (`587a3a3`) to 139.0 tokens/s.
+(Removing the drafter's `muse_norm_scalar` makes the run 0.08 ms slower, probably because the data that later ops depend on changes; it is counted as zero.)
+
+### Why each component is below the floor
+
+- **Decode projections (`tile_matvec`).** `diagnostics/bench-muse-matrix TILE=1 TOKENS=8 LAYERS=16 REPEATS=48`, less the 1.7 us share of submission: on ffn_down the kernel's weight and activation loads alone take 86.3 us, the same as a plain stream of the 74.8 MB (85.6 us). The full kernel takes 97.3 us. The whole gap is vector arithmetic that the loads do not hide (11%). On attn_q and attn_output the loads alone run at the floor (17-18 us) and the arithmetic adds about 5 us (25%). The output head (202,048 short rows) reaches the floor, so the loss grows with row length and with few workgroups, but the mechanism within the kernel is not isolated. gate+up has not been ablated separately.
+- **Verification projections (`muse_verify_rows`, 8 rows).** The ffn_down ablation (measured at `ce2f421`): a plain stream of the bytes takes 85.6 us, the kernel's weight loads alone 89, with staged activations 91 and the full kernel 101. Arithmetic that is not hidden is again the largest part (11%), followed by the load pattern (4%, about 14 us more on SwiGLU's two interleaved matrices) and the staging (2%). Q, K, V and gate (679 GB/s) and attn_output (664) lose more because each dispatch adds about 5 us to only 15-30 us of reading. Rejected causes: row placement in memory, load width, the grid's partial last round, two-chunk prefetch, and activations from registers without shared memory.
+- **Drafter projections at 16 rows (`muse_verify_int8`).** Its loads alone are as slow as the whole kernel: each instruction reads 16-byte pieces of sixteen rows, not whole lines. fc, Q, K, V and attn_output (482 GB/s) are small tensors (K and V are 3.8 MB per layer), so the per-dispatch fill and drain dominate them.
+- **Attention.** A layer reads about 1.7 MB of K/V, 2 us at the floor. A dispatch takes 12 us in decode and 20 us in verification: the work runs as dependent splits and a merge over few workgroups, so the time is latency, not bandwidth.
+- **Norm units and quantization.** They move kilobytes, so the time is the latency of their dependent dispatches. `muse_norm_scalar` runs each norm in one 1,024-thread workgroup so that its sums are bit-identical to the reference order. Memory is idle during all small ops: within one queue every barrier waits for all earlier work, so no weight read can run beside them.
 
 ### What is left
 
-At `f9c56c6` a math-low round takes 27.6 ms against the 19.6 ms floor:
+A math-low round takes about 27.6 ms against a 19.6 ms floor (verification plus one drafter run):
 
-- Verification projections, about 3.8 ms over their floor. The largest part is the row kernel's vector arithmetic, which does not overlap the loads although the vector units are less than half busy: deeper prefetch (two chunks ahead) and taking activations from registers instead of shared memory changed nothing. The cause is not identified yet.
-- Small ops between projections, about 3 ms in verification and 0.75 ms in the drafter. Memory is idle while they run, and within one queue every barrier waits for all earlier work, so a weight prefetch cannot run beside them. Main's `experiment/weight-stream` streamed the next weights on a second queue (a synthetic loop gained 27%, Qwen4 decode about 3.5%).
-- The drafter's sixteen-row projections on `muse_verify_int8`, about 0.5 ms over their floor: its loads alone are as slow as the whole kernel (16-byte pieces of sixteen rows per instruction).
-- Sixteen-way attention splits are not a lever: 16, 32 and 64 splits give the same verification time within 0.3 ms.
+- Verification projections, 3.7 ms over their floor, mostly unhidden arithmetic.
+- Small ops, 3.2 ms in verification and 0.65 ms in the drafter, while memory idles. Main's `experiment/weight-stream` streamed the next weights on a second queue (a synthetic loop gained 27%, Qwen4 decode about 3.5%).
+- Drafter projections, 1.1 ms over their floor: the 16-row kernel's load pattern, and the small tensors.
+- Attention splits are not a lever: 16, 32 and 64 splits give the same verification time within 0.3 ms.
 
 ### Changes
 
