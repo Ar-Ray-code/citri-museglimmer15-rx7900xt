@@ -230,9 +230,10 @@ module Citron
       offset, t, = weight('output.weight')
       cols, = t.dims
       logits = reserve(8*@vocab)
-      # muse_verify_int8 reads the 756 MB head once for the eight rows.
+      # muse_verify_rows8 reads the 756 MB head once for the eight rows, as
+      # verification does.
       params = [0, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, 8]
-      direct_variant('muse_verify_int8', [projection_format(t), 0], params, @vocab/16, 1)
+      direct_variant('muse_verify_rows8', [projection_format(t), 0], params, @vocab/8, 1)
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
       rows = PROPOSALS
       lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
