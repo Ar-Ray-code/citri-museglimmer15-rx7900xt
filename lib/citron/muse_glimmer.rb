@@ -1,4 +1,5 @@
 require_relative 'graph'
+require_relative 'sampling'
 
 module Citron
   # Single-sequence Muse Glimmer text decode: a dense trunk whose layers repeat
@@ -19,19 +20,34 @@ module Citron
     PROMPT_PARTIAL_BYTES = 64 * 1024**2
 
     # Layer groups run prompt batches of `batch` tokens; the head runs one.
-    def self.groups(model, capacity, greedy: true, batch: 1)
+    # The head returns the greedy token, `candidates` top-k pairs of token
+    # and capped logit, or (with neither) the raw logits.
+    def self.groups(model, capacity, greedy: true, batch: 1, candidates: 0, sampling: nil)
       count = model.metadata.fetch('muse-glimmer.block_count')
       graphs = (0...count).step(LAYERS_PER_GROUP).map do |first|
         new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch)
       end
-      graphs << new(model, [], capacity, logits: true, greedy: greedy)
+      graphs << new(model, [], capacity, logits: true, greedy: greedy, candidates: candidates, sampling: sampling)
     end
 
-    def initialize(model, layers, *args, batch: 1, **kwargs)
+    def initialize(model, layers, *args, batch: 1, candidates: 0, sampling: nil, **kwargs)
       raise ArgumentError, "prompt batches must be at most #{RING_SLACK} tokens" if batch > RING_SLACK
       @last_layer = layers.to_a.last
+      @candidates, @sampling = candidates, sampling
       super(model, layers, *args, batch: batch, **kwargs)
       mark_independent_projections
+    end
+
+    # The recent tokens the penalties apply to.
+    def write_penalty_history(arena, history, ids)
+      rows = ids.map do |id|
+        history = (history + [id]).last(Sampling::HISTORY)
+        unique = history.uniq
+        unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
+      end
+      data = rows.flatten.pack('L<*')
+      arena[@penalty_input*4,data.bytesize] = data
+      history
     end
 
     private
@@ -49,7 +65,33 @@ module Citron
 
     def meta(key) = @model.metadata.fetch("muse-glimmer.#{key}")
     def input_width = @emb
-    def extra_inputs = []
+    def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY]] : []
+
+    # Sampling sees the scaled and capped logits, as llama.cpp's sampler does.
+    def select_output(greedy)
+      penalties = @sampling&.penalties?
+      if @candidates.positive? || penalties
+        scale, cap = meta('logit_scale'), meta('final_logit_softcapping')
+        record(0, (@output_size+63)/64, 23, @output, @output_size, bits(scale), bits(cap))
+      end
+      if penalties
+        @penalty_input = alloc(Sampling::HISTORY)
+        record(0, 1, 42, @output, @penalty_input, bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty))
+      end
+      return super if @candidates.zero?
+      n = @output_size
+      pairs = 0
+      loop do
+        groups = (n+255)/256
+        dest = alloc(groups*@candidates*2)
+        record(0, groups, 32, @output, dest, n, @candidates, pairs)
+        @output = dest
+        n = groups*@candidates
+        pairs = 1
+        break if groups == 1
+      end
+      @output_size = @candidates*2
+    end
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def prepare_shader = 'prepare_muse'

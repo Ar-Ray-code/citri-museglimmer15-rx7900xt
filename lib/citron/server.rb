@@ -103,10 +103,11 @@ module Citron
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 1024,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
+      @model = GGUF.new(path)
+      raise ArgumentError, '--listen does not support Muse Glimmer yet' if @model.metadata['general.architecture'] == 'muse-glimmer'
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
-      @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))

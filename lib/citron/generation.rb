@@ -1,5 +1,6 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
+require_relative 'muse_generation'
 
 module Citron
   module Generation
@@ -8,9 +9,15 @@ module Citron
     def run(path, prompt, limit=nil, context_size: nil, gpu_index: nil, draft: nil, langfix: false, looped: nil, sampling: nil,
             seed: draft ? 42 : 1, prefill_batch: nil, dflash2_confidence: nil, dflash2_width: nil, dflash2_adaptive: nil, **sampling_options)
       text = prompt.respond_to?(:read) ? prompt.read : File.binread(prompt)
-      sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
       model = GGUF.new(path)
+      if model.metadata['general.architecture'] == 'muse-glimmer'
+        unsupported = { '--draft' => draft, '--langfix' => langfix, '--looped' => looped, '--dflash2-*' => [dflash2_confidence, dflash2_width, dflash2_adaptive].any? { |v| !v.nil? } }
+        unsupported.each { |option, value| raise ArgumentError, "#{option} is not supported for Muse Glimmer" if value }
+        return muse(model, text, limit, context_size: context_size, gpu_index: gpu_index, seed: seed,
+                    prefill_batch: prefill_batch, start: start, **sampling_options)
+      end
+      sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       capacity = context_size || 262_144
       validate_model(model, capacity)
       vocab = Vocab.open(path)

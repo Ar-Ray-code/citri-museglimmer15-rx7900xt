@@ -1,5 +1,6 @@
 #!/usr/bin/env ruby
-# Greedy Muse Glimmer completion for bring-up: the prompt runs one token at a time.
+# Greedy Muse Glimmer completion of a raw prompt, for checks against
+# diagnostics/reference-logits (see CITRON_LOGITS below).
 require_relative '../lib/citron/muse_glimmer'
 require_relative '../lib/citron/native'
 

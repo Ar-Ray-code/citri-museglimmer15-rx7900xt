@@ -371,6 +371,22 @@ void argmax() {
 #ifdef QWEN4
 #include "qwen4_ops.glsl"
 #endif
+#ifdef MUSE
+#include "sampling_ops.glsl"
+// Scale the logits and apply the tanh softcap, in place.
+void softcap() {
+    if(idx<p.b) put(p.a+idx,uintBitsToFloat(p.d)*tanh(readf(p.a+idx)*uintBitsToFloat(p.c)/uintBitsToFloat(p.d)));
+}
+// Each recent token occurs in exactly one lane. Apply the penalties before
+// the top-k reduction.
+void penalize() {
+    uint id=w[p.b+lane];
+    if(id!=0xffffffffu) {
+        float v=readf(p.a+id), repeat=uintBitsToFloat(p.d);
+        put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-uintBitsToFloat(p.c));
+    }
+}
+#endif
 void execute_token() {
 #ifdef QWEN4
     if(p.op==8 && p.d==256 && p.e==8 && gl_SubgroupSize>=32) { route_qwen4(); return; }
@@ -404,6 +420,11 @@ void execute_token() {
         break;
     }
     case 11: argmax(); break;
+#ifdef MUSE
+    case 23: softcap(); break;
+    case 32: top_candidates(); break;
+    case 42: penalize(); break;
+#endif
     case 9: if(idx<p.e) put(p.d+idx,readf(p.a+idx)+sigmoid(readf(p.b))*readf(p.c+idx)); break;
 #ifdef MUSE
     // Add a weighted branch scaled by its RMS factor to the residual stream.
