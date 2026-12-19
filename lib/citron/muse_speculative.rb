@@ -4,32 +4,42 @@ require_relative 'muse_sampling'
 require_relative 'dflash2'
 
 module Citron
-  # Runs the Muse Glimmer drafter: each forecast first injects up to sixteen
-  # staged rows of committed target features. A backlog's earlier chunks run
-  # the injection alone. Features travel through the host.
+  # Runs the Muse Glimmer drafter on the target's device. Committed rows
+  # stay in the target's tap groups: the drafter gathers them on the GPU, so
+  # they must be injected before the target's next run replaces them.
+  # Deferred rows (at most sixteen) run with the next forecast; others run
+  # at once, sixteen at a time, without a forecast.
   class MuseDraft
-    def self.open(draft, target, capacity, gpu_index: nil)
-      graph = MuseDrafter.new(draft, target, capacity)
+    def self.open(draft, target, capacity, verifier)
+      contexts, offsets = verifier.tap_sources.transpose
+      graph = MuseDrafter.new(draft, target, capacity, sources: offsets)
       embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
-      graph.run(resident: true, gpu_index: gpu_index) do |ctx, arena, _|
-        yield new(graph, ctx, arena, embedding, target.metadata.fetch('muse-glimmer.embedding_length'))
+      graph.run(resident: true, shared: contexts) do |ctx, arena, _|
+        yield new(graph, ctx, arena, embedding)
       end
     ensure
       embedding&.close
     end
 
-    def initialize(graph, ctx, arena, embedding, width)
-      @graph, @ctx, @arena, @embedding, @width = graph, ctx, arena, embedding, width
-      @row_bytes = MuseDrafter::LAYERS*width*4
-      @pending = []
-      mask = embedding.gather([graph.mask])
-      @arena[(graph.input+width)*4, mask.bytesize*(MuseDrafter::BLOCK-1)] = mask*(MuseDrafter::BLOCK-1)
+    def initialize(graph, ctx, arena, embedding)
+      @graph, @ctx, @arena, @embedding = graph, ctx, arena, embedding
+      @pending = nil
     end
 
-    # Stage the feature rows of consecutive committed positions.
-    def inject(position, features)
-      (features.bytesize/@row_bytes).times do |i|
-        @pending << [position+i, features.byteslice(i*@row_bytes, @row_bytes)]
+    # Rows first...first+count of the target's last run hold the features of
+    # positions position... .
+    def inject(position, first, count, defer: false)
+      @seconds ||= Hash.new(0.0)
+      # A deferred set that no forecast took (past the context's end) is
+      # stale once the target has run again.
+      @pending = nil
+      (0...count).step(MuseDrafter::BLOCK) do |i|
+        n = [count-i, MuseDrafter::BLOCK].min
+        if defer && n == count
+          @pending = [position, first, n]
+        else
+          forecast([position+i, first+i, n], position+i, 0, MuseDrafter::INJECT_MODE)
+        end
       end
     end
 
@@ -40,14 +50,8 @@ module Citron
 
     def lattice(pos, anchor)
       @seconds ||= Hash.new(0.0)
-      loop do
-        rows = @pending.shift(MuseDrafter::BLOCK)
-        if @pending.empty?
-          forecast(rows, pos, anchor)
-          break
-        end
-        forecast(rows, pos, anchor, MuseDrafter::INJECT_MODE)
-      end
+      forecast(@pending, pos, anchor)
+      @pending = nil
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       result = @arena[@graph.output*4, @graph.lattice_bytes]
       @seconds[:read] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
@@ -60,15 +64,18 @@ module Citron
     private
 
     def forecast(rows, pos, anchor, mode = 1)
-      data = rows.map(&:last).join
-      @arena[@graph.features*4, data.bytesize] = data unless data.empty?
+      position, first, count = rows || [pos+MuseDrafter::BLOCK-1, 0, 0]
       # Without rows, row 0 writes into a block slot the forecast overwrites.
-      injected = rows.empty? ? [pos+MuseDrafter::BLOCK-1] : rows.map(&:first)
+      # Rows past the count repeat the last position, which writes no K/V.
+      injected = (position...position+[count, 1].max).to_a
       injected += [injected.last]*(MuseDrafter::BLOCK-injected.size)
+      @arena[@graph.gather*4, 8] = [count, first].pack('L<2')
       @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected.pack('L<*')
       @arena[@graph.position*4, 4*MuseDrafter::BLOCK] = (pos...pos+MuseDrafter::BLOCK).to_a.pack('L<*')
-      @embedding.gather([anchor]) { |bytes| @arena.pointer(@graph.input*4, bytes) }
-      @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
+      if mode == 1
+        @embedding.gather([anchor]) { |bytes| @arena.pointer(@graph.input*4, bytes) }
+        @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
+      end
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       Compute.check(Compute.run_chain([@ctx], 1, mode))
       key = mode == 1 ? :run : :inject
@@ -95,7 +102,7 @@ module Citron
       taps = draft.metadata.fetch('dflash.target_layers')
       window = draft.metadata.fetch('dflash.attention.sliding_window')
       MuseVerifier.open(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling, gpu_index: gpu_index) do |v|
-        MuseDraft.open(draft, model, capacity, gpu_index: gpu_index) do |d|
+        MuseDraft.open(draft, model, capacity, v) do |d|
           warn "#{v.device}, DFlash2 width #{width}, confidence #{confidence}, target layers #{taps.join(',')}"
           ready = clock
           warn 'ready after %.3f s, %d prompt tokens, batch %d, context %d' % [ready-start, ids.size, batch, capacity]
@@ -104,12 +111,12 @@ module Citron
           tail = [prompt.size-window, 0].max
           v.prefill(prompt) do |pos, n|
             from = [tail, pos].max
-            d.inject(from, v.features(from-pos, pos+n-from)) if pos+n > from
+            d.inject(from, from-pos, pos+n-from) if pos+n > from
           end
           v.penalty_history = prompt
           prefill_seconds = clock-ready
           row = v.step(ids.last)
-          d.inject(ids.size-1, v.features(0, 1))
+          d.inject(ids.size-1, 0, 1, defer: true)
           anchor = sampling.sample(row, rng)
           first = clock
           rounds = emitted = proposed = accepted = 0
@@ -133,7 +140,7 @@ module Citron
             good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
             v.commit(1+good)
             t = clock
-            d.inject(pos, v.features(0, 1+good))
+            d.inject(pos, 0, 1+good, defer: true)
             elapsed[:features] += clock-t
             rounds += 1
             if rounds == 20 && ENV['CITRON_PROFILE_DRAFT']

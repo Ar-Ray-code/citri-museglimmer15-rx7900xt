@@ -42,12 +42,6 @@ module Citron
       @tap = resolve.call(@tap) if @tap
     end
 
-    def extra_transfer_ranges = @tap ? [[@tap, @emb*@batch]] : []
-
-    def record_aux_outputs(ctx, width)
-      Compute.output(ctx, @tap*4, width*@emb*4) if @tap
-    end
-
     def build_prompt_schedule
       widest = @batch
       super
@@ -80,7 +74,6 @@ module Citron
       @verify.each do |width, (_, _, dispatches)|
         Compute.check(Compute.begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
         record_prompt_rows(ctx, previous, width, dispatches)
-        record_aux_outputs(ctx, width)
         Compute.output(ctx, @output*4, width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
       end
@@ -115,7 +108,7 @@ module Citron
       @active, @rows, @candidates, @batch, @device = active, rows, candidates, batch, device
       @width = model.metadata.fetch('muse-glimmer.embedding_length')
       @chain = active.map { |_, ctx, _| ctx }
-      @taps = active.filter_map { |g, _, arena| [g, arena] if g.tap }
+      @taps = active.filter_map { |g, ctx, _| [ctx, g.tap] if g.tap }
       raise 'expected five feature taps' unless @taps.size == 5
       @history = [] if sampling&.penalties?
       @position = 0
@@ -135,12 +128,9 @@ module Citron
       end
     end
 
-    # The feature rows of the last run, five taps per row.
-    def features(first, count)
-      layers = @taps.map { |g, arena| arena[(g.tap+first*@width)*4, count*@width*4] }
-      bytes = @width*4
-      count.times.map { |i| layers.map { |data| data.byteslice(i*bytes, bytes) }.join }.join
-    end
+    # The five tap groups' contexts and the word offsets of their feature
+    # rows (row i of the last run at offset+i*width), in tap order.
+    def tap_sources = @taps
 
     def verification_times(width)
       sums = Hash.new(0.0)

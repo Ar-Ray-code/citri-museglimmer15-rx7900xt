@@ -86,10 +86,14 @@ module Citron
       File.expand_path("../../build/#{dir}/#{name}.spv", __dir__)
     end
 
-    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
+    # shared: contexts on the same device whose arenas the shaders read at
+    # bindings 1, 2, ... (the first one's device is used).
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [])
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first || shared.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0,
+                   shared_buffers: shared.size, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
+        shared.each_with_index { |source, i| Compute.check(Compute.bind_shared_buffer(ctx, 1+i, source)) }
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks

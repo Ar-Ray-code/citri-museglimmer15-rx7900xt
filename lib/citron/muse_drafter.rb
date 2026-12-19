@@ -3,8 +3,9 @@ require_relative 'muse_glimmer'
 module Citron
   # Meta's DFlash2 drafter for Muse Glimmer, as llama.cpp's dflash2 graph
   # runs it, recorded as one sixteen-row prompt schedule. The schedule first
-  # injects up to sixteen committed rows (target features through fc and
-  # the encoder norm into each layer's K/V), then forecasts the block: the
+  # injects up to sixteen committed rows (target features, gathered from the
+  # target's tap groups on the GPU, through fc and the encoder norm into
+  # each layer's K/V), then forecasts the block: the
   # anchor and fifteen mask tokens through five non-causal layers with
   # block convolutions, the target's output head, top-16 candidates per
   # proposal row and the selector's transition scores. Injected rows past
@@ -20,9 +21,11 @@ module Citron
     LATTICE_WORDS = CANDIDATES + CANDIDATES*CANDIDATES
     # Verification takes up to eight rows: the anchor and seven proposals.
     PROPOSALS = 7
-    attr_reader :features, :inject_position, :anchor, :taps, :mask
+    attr_reader :gather, :inject_position, :anchor, :taps, :mask
 
-    def initialize(draft, target, capacity)
+    # sources: the word offsets of the five target taps (in tap order) in
+    # the arenas bound at bindings 1 to 5.
+    def initialize(draft, target, capacity, sources:)
       meta = draft.metadata
       expected = { 'block_count' => LAYERS, 'block_size' => BLOCK, 'attention.causal' => 0, 'conv_kernel_size' => 2,
                    'selector_rank' => RANK, 'selector_top_k' => CANDIDATES, 'attention.key_length' => 128,
@@ -32,6 +35,8 @@ module Citron
         raise ArgumentError, 'expected a Muse Glimmer DFlash2 drafter'
       end
       @target = target
+      @sources = sources
+      raise ArgumentError, 'expected five tap sources' unless sources.size == LAYERS
       @taps = meta.fetch('dflash.target_layers')
       @mask = meta.fetch('tokenizer.ggml.mask_token_id')
       @vocab = target.tensors.fetch('output.weight').dims.last
@@ -58,8 +63,11 @@ module Citron
       @prompt_base, @prompt_params, @prompt_dispatches = main
     end
 
+    # A prompt kernel's id counts the tile variants registered before it, so
+    # direct dispatches name their kernels until the graph is complete.
     def prompt_operations
       ops = super
+      ops.each { |kernel, _, args| args[0] = prompt_kernel(*args[0]) if kernel == :direct && args[0].is_a?(Array) }
       return ops unless @inject_only
       last = ops.index { |op| op.equal?(@inject_last) } or raise 'injection ops were rewritten'
       ops.first(last+1)
@@ -79,7 +87,15 @@ module Citron
     end
 
     def meta(key) = @model.metadata.fetch("dflash.#{key}")
-    def extra_inputs = [[@features, LAYERS*@emb], [@inject_position, 1], [@anchor, 1]]
+    def extra_inputs = [[@gather, 1], [@inject_position, 1], [@anchor, 1]]
+
+    # Each run copies the anchor's embedding (the mask rows after it are
+    # uploaded once), the positions, the gathered rows and the anchor.
+    def record_prompt_rows(ctx, previous, width, dispatches)
+      raise 'the drafter has no previous group' if previous
+      Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, 8], [@inject_position*4, width*4], [@anchor*4, 4]])
+      dispatches.each { |kernel, params, groups, n, independent| record_grid(ctx, kernel, params, groups, n, independent) }
+    end
     def noncausal? = true
     def prompt_attention_waves = meta('attention.head_count') / meta('attention.head_count_kv')
     def prompt_attention_kernel = "muse_prompt_attention#{prompt_attention_waves}"
@@ -100,6 +116,13 @@ module Citron
 
     def upload_extra_parameters(arena)
       super
+      rows = Weights::MappedRows.new(@target.path, @target.tensors.fetch('token_embd.weight'))
+      begin
+        mask = rows.gather([@mask])
+      ensure
+        rows.close
+      end
+      arena[(@input+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
       base, params, = @inject_schedule
       arena[base*4, params.bytesize] = params
       offset, t, = @head
@@ -139,11 +162,13 @@ module Citron
 
     # Committed rows' target features become each layer's context K/V.
     def inject
-      @features = alloc(LAYERS*@emb)
+      @gather = alloc(2)
       @inject_position = alloc(1)
       @anchor = alloc(1)
       @layer = nil
-      g = input_norm(matrix('fc', @features), nil, 'enc.output_norm').last
+      features = alloc(LAYERS*@emb)
+      direct('muse_features', [@gather, features, @emb, *@sources], [(@emb+127)/128, LAYERS], BLOCK)
+      g = input_norm(matrix('fc', features), nil, 'enc.output_norm').last
       LAYERS.times do |layer|
         @layer = layer
         write_kv(layer, matrix('attn_k', g), matrix('attn_v', g), @inject_position)
@@ -191,7 +216,7 @@ module Citron
     def direct(kernel, params, groups, rows) = direct_variant(kernel, nil, params, groups, rows)
 
     def direct_variant(kernel, formats, params, groups, rows)
-      @dispatches << [:direct, nil, [prompt_kernel(kernel, formats), params.pack('L*').ljust(64, "\0"), groups, rows]]
+      @dispatches << [:direct, nil, [[kernel, formats], params.pack('L*').ljust(64, "\0"), groups, rows]]
     end
 
     # Top-16 candidates of the proposal rows that verification can take

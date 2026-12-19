@@ -135,9 +135,9 @@ all: build/decode_muse_prompt.spv build/muse_attention_prompt.spv build/muse_pro
 build/muse_prompt_attention.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-all: build/muse_prompt_attention4.spv build/muse_selector.spv
+all: build/muse_prompt_attention4.spv build/muse_selector.spv build/muse_features.spv
 
-build/muse_selector.spv: shaders/muse_selector.comp | build
+build/muse_selector.spv build/muse_features.spv: build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp | build
