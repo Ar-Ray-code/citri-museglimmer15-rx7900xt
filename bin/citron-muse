@@ -20,7 +20,9 @@ end
 abort "usage: #{$0} MODEL.gguf PROMPT.txt MAX_OUTPUT_TOKENS" unless ARGV.size == 3
 path, prompt, limit = ARGV
 limit = Integer(limit)
+# CITRON_LOGITS_FROM skips the rows of earlier positions.
 dump = ENV['CITRON_LOGITS'] && File.open(ENV['CITRON_LOGITS'], 'wb')
+dump_from = Integer(ENV.fetch('CITRON_LOGITS_FROM', 0))
 start = clock
 model = Citron::GGUF.new(path)
 abort 'expected muse-glimmer' unless model.metadata['general.architecture'] == 'muse-glimmer'
@@ -49,11 +51,11 @@ begin
       active.each { |graph, _, arena| arena[graph.position*4, 4] = position }
       pos += 1
       Citron::Compute.check(Citron::Compute.run_chain(chain, dump || pos >= ids.size ? active.size : active.size-1, 0))
-      if dump
+      if dump && pos > dump_from
         logits = active.last.last[graphs.last.output*4, vocab_size*4].unpack('e*')
         dump.write(logits.map { |x| cap*Math.tanh(x*scale/cap) }.pack('e*'))
-        break if pos == ids.size
       end
+      break if dump && pos == ids.size
       if pos < ids.size
         id = ids[pos]
         next

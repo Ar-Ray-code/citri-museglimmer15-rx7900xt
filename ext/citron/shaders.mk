@@ -125,7 +125,10 @@ all: build/decode_muse.spv
 build/decode_muse.spv: shaders/decode.comp shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
 
-all: build/prepare_muse.spv
+all: build/prepare_muse.spv build/attention_tile_muse.spv
+
+build/attention_tile_muse.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
 
 build/prepare_muse.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@

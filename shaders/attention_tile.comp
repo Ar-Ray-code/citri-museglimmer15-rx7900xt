@@ -29,7 +29,12 @@ void select_token() {
 #define p parameters[schedule.start + token]
 #endif
 #else
+#ifdef MUSE
+// ring: slots in a sliding-window cache (0 for a full cache); window: positions each query sees.
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection,ring,window; } p;
+#else
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; } p;
+#endif
 #endif
 #ifdef QWEN4_SPARSE
 #include "qwen4_kv.glsl"
@@ -93,6 +98,37 @@ void execute_token() {
             w[at+p.dim+1]=floatBitsToUint(sum[h]);
         }
     }
+}
+#elif defined(MUSE)
+// A sliding-window cache keeps position i in slot i % ring. Slots that hold
+// positions outside the window are masked.
+void execute_token() {
+    uint tile=gl_WorkGroupID.x, head=gl_WorkGroupID.z;
+    uint last=w[p.pos], top=p.ring==0 ? last : min(last,p.ring-1);
+    uint first=tile*16;
+    if(first>top) return;
+    uint lane=gl_LocalInvocationID.x,slot=first+lane/16,kvhead=head/p.repeat_heads;
+    bool visible=slot<=top && (p.ring==0 || (last-slot)%p.ring<p.window);
+    float score=0;
+    if(visible) {
+        uint base=(slot*p.kvheads+kvhead)*p.dim;
+        for(uint i=lane%16;i<p.dim;i+=16)
+            score+=cached(p.k,base+i)*uintBitsToFloat(w[p.q+head*p.dim+i]);
+    }
+    score=subgroupClusteredAdd(score,16)*inversesqrt(float(p.dim));
+    if(lane%16==0) scores[lane/16]=visible ? score : -1.0/0.0;
+    barrier();
+    float mx=scores[0],sum=0,acc=0;
+    uint count=min(16,top-first+1),out_at=p.partial+(head*p.tiles+tile)*(p.dim+2);
+    for(uint i=1;i<count;i++) mx=max(mx,scores[i]);
+    for(uint i=0;i<count;i++) {
+        if(scores[i]==-1.0/0.0) continue;
+        float factor=exp(scores[i]-mx);
+        if(lane<p.dim) acc+=factor*cached(p.v,((first+i)*p.kvheads+kvhead)*p.dim+lane);
+        sum+=factor;
+    }
+    if(lane<p.dim) w[out_at+lane]=floatBitsToUint(acc);
+    if(lane==0) { w[out_at+p.dim]=floatBitsToUint(mx); w[out_at+p.dim+1]=floatBitsToUint(sum); }
 }
 #else
 void execute_token() {

@@ -188,7 +188,12 @@ void cache_write() {
 #ifdef PROMPT
     if(token>0 && w[p.c]==w[p.c-1]) return;
 #endif
+#ifdef MUSE
+    // e: the ring length of a sliding-window cache, or 0.
+    uint off=row*32, base=p.b+((p.e==0 ? w[p.c] : w[p.c]%p.e)*p.d+row)*9;
+#else
     uint off=row*32, base=p.b+(w[p.c]*p.d+row)*9;
+#endif
     if(lane<32) scratch[lane]=abs(readf(p.a+off+lane));
     barrier();
     for(uint s=16;s>0;s/=2) { if(lane<s) scratch[lane]=max(scratch[lane],scratch[lane+s]); barrier(); }
@@ -251,7 +256,11 @@ void finish_projection() {
 }
 // Merge the populated tiles and apply the query gate.
 void attention() {
+#ifdef MUSE
+    uint dim=p.d, tiles=p.f, count=min(tiles,w[p.e]/16+1);
+#else
     uint dim=p.d, tiles=p.f, count=w[p.e]/16+1;
+#endif
     uint base=p.a+row*tiles*(dim+2);
     float mx=readf(base+dim);
     for(uint i=1;i<count;i++) mx=max(mx,readf(base+i*(dim+2)+dim));

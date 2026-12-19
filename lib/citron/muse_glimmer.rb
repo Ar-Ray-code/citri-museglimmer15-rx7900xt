@@ -9,6 +9,10 @@ module Citron
     # llama.cpp normalizes the attention and FFN outputs with this epsilon.
     POST_NORM_EPS = 1e-8
     LAYERS_PER_GROUP = 4
+    # Sliding-window caches hold this many positions beyond the window, so
+    # that rows written ahead (verification, prompt batches) overwrite none of
+    # the positions an earlier row still sees.
+    RING_SLACK = 512
 
     def self.groups(model, capacity, greedy: true)
       count = model.metadata.fetch('muse-glimmer.block_count')
@@ -41,6 +45,7 @@ module Citron
     def input_width = @emb
     def extra_inputs = []
     def decode_shader = 'decode_muse'
+    def attention_shader = 'attention_tile_muse'
     def prepare_shader = 'prepare_muse'
     def tile_formats = TILES
     def variant_loader(shader) = shader == 'tile_matvec' ? :add_wave32_variant : super
@@ -111,6 +116,15 @@ module Citron
       @checkpoints[layer] = add_normalized(h, @pending)
     end
 
+    # A full cache keeps every position for prompt-cache transfers. A
+    # sliding-window cache is a ring of `ring` slots.
+    def write_attention_cache(vec, blocks, ring)
+      return super(vec, blocks, nil) if ring.zero?
+      cache = reserve(ring * blocks * 9)
+      record(0, blocks, 6, vec, cache, @position, blocks, ring)
+      cache
+    end
+
     def head_input(x) = prepared_norm(x, 'output_norm', rms_eps).first
     def rms_eps = meta('attention.layer_norm_rms_epsilon')
 
@@ -122,13 +136,13 @@ module Citron
       v = matrix('attn_v', x)
       gate = matrix('attn_gate', x)
       sliding = sliding?(@layer)
-      # Within one window, sliding-window attention sees every position.
-      raise ArgumentError, 'contexts beyond the sliding window are not supported yet' if sliding && @capacity > meta('attention.sliding_window')
+      window = sliding ? meta('attention.sliding_window') : 0
+      ring = sliding ? [@capacity, window + RING_SLACK].min : 0
       rot = sliding ? meta('rope.dimension_count') : 0
       freq = sliding ? meta('rope.freq_base_swa') : meta('rope.freq_base')
       blocks = kvheads * dim / 32
       # Only the K cache write depends on another of these four ops.
-      vc = write_attention_cache(v, blocks, dim)
+      vc = write_attention_cache(v, blocks, ring)
       @dispatches.last[3] = true
       qrot, krot = [[q, heads, 'q'], [k, kvheads, 'k']].map do |vec, n, name|
         y = alloc(dim * n)
@@ -136,14 +150,15 @@ module Citron
         y
       end
       @dispatches[-2][3] = true
-      kc = write_attention_cache(krot, blocks, dim)
-      tiles = (@capacity + 15) / 16
+      kc = write_attention_cache(krot, blocks, ring)
+      tiles = ((sliding ? ring : @capacity) + 15) / 16
       stride = heads * tiles * (dim + 2)
-      partial = attention_workspace(stride, 1)
+      # Layers run in order, so a group's layers share one workspace per size.
+      partial = (@attention_workspaces ||= {})[stride] ||= attention_workspace(stride, 1)
       @strides[partial] = stride
       @partial_slots[partial] = 1
       out = alloc(dim * heads)
-      record(1, [tiles, heads], qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles, 0)
+      record(1, [tiles, heads], qrot, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles, 0, ring, window)
       if tiles >= 64
         record(0, heads * (dim/16), 13, partial, gate, out, dim, @position, tiles)
       else
