@@ -119,7 +119,7 @@ module Citron
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
+    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short].freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -327,7 +327,9 @@ module Citron
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
         heads_total = kvheads * repeat
         split = prompt_split(args)
-        kernel = prompt_kernel(ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel, [0, 0])
+        kernel = ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel
+        # Short batches build the queries in registers.
+        kernel = prompt_kernel(@batch <= 16 ? "#{kernel}_short" : kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
         if @batch <= 16

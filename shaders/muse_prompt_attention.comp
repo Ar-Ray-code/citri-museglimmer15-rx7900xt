@@ -158,9 +158,22 @@ void main() {
     }
     barrier();
 
+    MAT(float16_t,gl_MatrixUseB) query[8];
+#ifdef REGISTER_QUERIES
+    // Short batches: Q^T as eight B operands (channels by tokens) built in
+    // registers, without barriers. B element e of lane l is channel 16d+e
+    // of token l%16 (more registers than prompt batches can spare).
+    {
+        uint token=min(token0+lane%16,p.batch-1), at=p.q+(token*p.heads+head)*DIM;
+        [[unroll]] for(uint d=0;d<8;d++) {
+            float x[16];
+            [[unroll]] for(uint e=0;e<16;e++) x[e]=uintBitsToFloat(w[at+16*d+e]);
+            [[unroll]] for(uint e=0;e<16;e++) query[d][e]=float16_t(x[e]);
+        }
+    }
+#else
     // Stage this wave's queries as FP16 through the K/V buffers, four waves
     // at a time, and keep Q^T as eight B operands (channels by tokens).
-    MAT(float16_t,gl_MatrixUseB) query[8];
     for(uint round=0;round<(WAVES+3)/4;round++) {
         if(wave/4==round) {
             uint dst=(wave%4)*16*DIM;
@@ -182,6 +195,7 @@ void main() {
         }
         barrier();
     }
+#endif
 
     // This lane's token, and its half of each 16-key tile.
     uint token_pos=w[p.pos+min(token0+lane%16,p.batch-1)], half_row=lane/16;

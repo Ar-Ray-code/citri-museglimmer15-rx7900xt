@@ -145,6 +145,17 @@ build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp | build
 
 all: build/muse_prompt_attention_full.spv build/muse_matrix_int8.spv build/muse_matrix_swiglu.spv build/muse_norm_scalar.spv build/muse_verify_int8.spv build/muse_verify_swiglu.spv build/muse_verify_f16.spv
 
+all: build/muse_prompt_attention_short.spv build/muse_prompt_attention4_short.spv build/muse_prompt_attention_full_short.spv
+
+build/muse_prompt_attention_short.spv: shaders/muse_prompt_attention.comp | build
+	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -O $< -o $@
+
+build/muse_prompt_attention4_short.spv: shaders/muse_prompt_attention.comp | build
+	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DWAVES=4 -O $< -o $@
+
+build/muse_prompt_attention_full_short.spv: shaders/muse_prompt_attention.comp | build
+	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DFULL_CACHE -O $< -o $@
+
 build/muse_verify_f16.spv: shaders/muse_verify_f16.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
