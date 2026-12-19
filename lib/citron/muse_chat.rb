@@ -7,8 +7,14 @@ module Citron
   # Text turns and function calls in Muse Glimmer's GGUF chat template
   # (tokenizer.chat_template), rendered as the template renders them. Message
   # text is escaped as the template's esc() does and marked for Chat.tokens.
-  # Images are not supported yet.
+  # An image part, which the template renders as <|patch|>, becomes the
+  # image's embeddings between <|image_start|> and <|image_end|>, as llama.cpp's
+  # mtmd places Muse Glimmer images: here IMAGE, whose <|patch|> the server
+  # expands into the image's tokens.
   class MuseChat
+    IMAGE = '<|image_start|><|patch|><|image_end|>'
+    IMAGE_TOKEN = '<|patch|>'
+
     attr_reader :tools, :images
 
     def initialize(messages, tools, choice, reasoning:)
@@ -29,6 +35,7 @@ module Citron
     end
 
     def prompt
+      @images = []
       messages = @messages
       messages.each do |m|
         raise ArgumentError, 'invalid chat message' unless m.is_a?(Hash) && %w[system developer user assistant tool].include?(m['role'])
@@ -166,7 +173,9 @@ module Citron
         raise ArgumentError, 'expected a content part' unless part.is_a?(Hash)
         case part['type']
         when 'text', 'input_text', 'output_text' then mark(escape(checked(part.fetch('text', ''))))
-        when 'image', 'input_image', 'image_url' then raise ArgumentError, 'images are not supported for Muse Glimmer yet'
+        when 'image', 'input_image', 'image_url'
+          @images << Chat.image_bytes(part['image_url'] || part['image'])
+          IMAGE.b
         when 'video', 'input_video', 'video_url' then raise ArgumentError, 'video input is unsupported'
         else +''
         end

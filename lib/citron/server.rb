@@ -116,7 +116,6 @@ module Citron
           raise ArgumentError, "Muse Glimmer reasoning must be one of #{MuseSampling::EFFORTS.join(', ')}"
         end
         raise ArgumentError, '--looped and --langfix are not supported for Muse Glimmer' if looped || langfix
-        raise ArgumentError, '--mmproj is not supported for Muse Glimmer yet' if mmproj
         maximum = @model.metadata.fetch('muse-glimmer.context_length')
         raise ArgumentError, "context size must be between 1 and #{maximum}" unless @capacity.between?(1, maximum)
         @defaults = MuseSampling.new(model: @model, draft: draft, **sampling_options)
@@ -132,8 +131,10 @@ module Citron
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       if @muse
         @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
+        @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
+        @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
         @cache = MusePromptCache.new(@model, @vocab, @capacity, draft: draft, gpu_index: gpu_index, sessions: cache_sessions,
-                                     ram_mib: cache_ram, storage: cache_storage)
+                                     ram_mib: cache_ram, storage: cache_storage, images: @images, image_token: @image_token)
       else
         @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
         @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
@@ -254,7 +255,7 @@ module Citron
       end
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
-      ids = with_images(ids, conversation.images) if chat && !@muse
+      ids = with_images(ids, conversation.images, @muse ? @image_token : Images::TOKEN) if chat
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
@@ -357,13 +358,14 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
-    # Each <|image_pad|> of an image part becomes that image's tokens.
-    def with_images(ids, images)
+    # Each image marker (<|image_pad|>, or Muse Glimmer's <|patch|>) of an
+    # image part becomes that image's tokens.
+    def with_images(ids, images, token)
       return ids if images.empty?
       raise ArgumentError, 'images need a server started with --mmproj' unless @images
-      raise ArgumentError, 'image markers do not match the images' unless ids.count(Images::TOKEN) == images.size
+      raise ArgumentError, 'image markers do not match the images' unless ids.count(token) == images.size
       expanded = images.map { |bytes| @images.ids(bytes) }
-      ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
+      ids.flat_map { |id| id == token ? expanded.shift : id }
     end
 
     # A Muse Glimmer turn is a series of messages, each a header naming its

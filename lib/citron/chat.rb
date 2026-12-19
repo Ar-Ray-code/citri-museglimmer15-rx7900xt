@@ -167,8 +167,10 @@ module Citron
       text.empty? ? text.b : OPEN + text.b + CLOSE
     end
 
+    def image_bytes(image) = Chat.image_bytes(image)
+
     # Images arrive inline as data URLs: the server fetches nothing.
-    def image_bytes(image)
+    def self.image_bytes(image)
       url = image.is_a?(Hash) ? image['url'] : image
       match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url.to_s)
       raise ArgumentError, 'expected an image as a base64 data URL' unless match

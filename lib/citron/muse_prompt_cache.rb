@@ -10,8 +10,9 @@ module Citron
     WIDTH = 8
     CONFIDENCE = 0.35
 
-    def initialize(model, vocab, capacity, draft: nil, **options)
+    def initialize(model, vocab, capacity, draft: nil, image_token: nil, **options)
       super(model, vocab, capacity, draft: draft, **options)
+      @image_token = image_token
       @draft_model = GGUF.new(draft) if draft
     end
 
@@ -28,6 +29,7 @@ module Citron
       MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, candidates: candidates,
                         sampling: sampling, gpu_index: @gpu_index, lifetime: @lifetime) do |target|
         @target = target
+        target.set_images(@images, @image_token) if @images
         MuseDraft.open(@draft_model, @model, @capacity, target, lifetime: @lifetime) { |d| @drafter = d } if @draft_model
       end
       @configuration = key

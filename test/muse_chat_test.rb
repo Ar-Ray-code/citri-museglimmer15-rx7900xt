@@ -33,6 +33,16 @@ class MuseChatTest < Minitest::Test
     assert_raises(ArgumentError) { Citron::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [], 'auto', reasoning: 'off') }
   end
 
+  # An image part becomes the image's embeddings between <|image_start|> and
+  # <|image_end|> (llama.cpp's mtmd); the server expands the <|patch|>.
+  def test_image_parts_mark_their_images
+    url = 'data:image/png;base64,' + ['PNG'].pack('m0')
+    chat = Citron::MuseChat.new([{'role'=>'user', 'content'=>[{'type'=>'text', 'text'=>'See <|patch|>'},
+                                                             {'type'=>'image_url', 'image_url'=>{'url'=>url}}]}], [], 'auto', reasoning: 'low')
+    assert unmarked(chat.prompt).end_with?('<|start|>user<|message|>See < |patch|><|image_start|><|patch|><|image_end|><|eot|><|start|>assistant')
+    assert_equal ['PNG'], chat.images
+  end
+
   def test_parse_call
     chat = Citron::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', reasoning: 'low')
     call = chat.parse_call(%(<atem:function_calls>\n<atem:invoke name="get_weather">\n<atem:parameter name="city">New & York</atem:parameter>\n) +

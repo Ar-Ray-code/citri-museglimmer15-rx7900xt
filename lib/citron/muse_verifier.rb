@@ -89,6 +89,13 @@ module Citron
   class MuseVerifier
     attr_reader :position, :device, :batch, :tokens
 
+    # The encoder whose image tokens (negative IDs, see Images) prompts may
+    # contain, and the token that stands for them in the penalty history.
+    # Muse Glimmer gives image tokens consecutive positions, as text.
+    def set_images(images, token)
+      @images, @image_token = images, token
+    end
+
     def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil, lifetime: nil)
       graphs = MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
@@ -150,7 +157,7 @@ module Citron
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::LOAD_STATE))
       @tokens.slice!(position..)
       @position = position
-      @history = @tokens.last(Sampling::HISTORY) if @history
+      @history = plain(@tokens.last(Sampling::HISTORY)) if @history
       @pending = nil
     end
 
@@ -178,7 +185,7 @@ module Citron
           forward(slice, n == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(n), false)
         end
         @tokens&.concat(slice)
-        @history = (@history + slice).last(Sampling::HISTORY) if @history
+        @history = (@history + plain(slice)).last(Sampling::HISTORY) if @history
         yield @position-n, n if block_given?
         offset += n
       end
@@ -220,9 +227,20 @@ module Citron
 
     private
 
+    def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
+
     def forward(ids, mode, head, pad: ids.size)
       graph, _, arena = @active.first
+      images = ids if ids.any?(&:negative?)
+      ids = plain(ids) if images
       @rows.gather(ids) { |bytes| arena.pointer(graph.input*4, bytes) }
+      images&.each_with_index do |id, i|
+        next unless id.negative?
+        raise ArgumentError, 'image tokens need an image encoder' unless @images
+        image, = @images.fetch(id)
+        raise 'Muse Glimmer images take one position per token' unless image.n_pos == image.count
+        arena[(graph.input+i*@width)*4, @width*4] = @images.row(id)
+      end
       positions = ((@position...@position+ids.size).to_a + [@position+ids.size-1]*(pad-ids.size)).pack('L<*')
       if pad > ids.size
         padding = (pad-ids.size)*@width*4
