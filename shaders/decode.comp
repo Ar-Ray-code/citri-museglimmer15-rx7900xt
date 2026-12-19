@@ -396,6 +396,10 @@ void execute_token() {
     }
     case 11: argmax(); break;
     case 9: if(idx<p.e) put(p.d+idx,readf(p.a+idx)+sigmoid(readf(p.b))*readf(p.c+idx)); break;
+#ifdef MUSE
+    // Add a weighted branch scaled by its RMS factor to the residual stream.
+    case 10: if(idx<p.e) put(p.c+idx,readf(p.a+idx)+readf(p.b+idx)*readf(p.d)); break;
+#endif
     }
 }
 

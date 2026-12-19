@@ -36,7 +36,13 @@ void execute_token() {
     uint block=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,i=32*block+lane;
     float val=uintBitsToFloat(w[p.x+i]);
     if(p.addend!=0) {
-        val+=uintBitsToFloat(w[p.addend+i]); w[p.residual+i]=floatBitsToUint(val);
+#ifdef MUSE
+        // The addend is a weighted branch, and width holds its RMS factor's address.
+        val+=uintBitsToFloat(w[p.addend+i])*uintBitsToFloat(w[p.width]);
+#else
+        val+=uintBitsToFloat(w[p.addend+i]);
+#endif
+        w[p.residual+i]=floatBitsToUint(val);
     }
     if(p.inverse!=0) {
         val*=uintBitsToFloat(w[p.inverse+i/p.width]);

@@ -125,6 +125,11 @@ all: build/decode_muse.spv
 build/decode_muse.spv: shaders/decode.comp shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
 
+all: build/prepare_muse.spv
+
+build/prepare_muse.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
+
 all: build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv build/qwen4_router8_prompt.spv build/qwen4_norm_prepare.spv
 
 build/qwen4_router8_prompt.spv: shaders/qwen4_router_prompt.comp shaders/wave_sum64.glsl | build

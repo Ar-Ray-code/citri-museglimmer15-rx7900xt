@@ -39,6 +39,8 @@ begin
     first_graph, _, first_arena = active.first
     generated = pos = 0
     first = last = nil
+    profile = Hash.new(0.0) if ENV['CITRON_PROFILE']
+    profiled = 0
     id = ids[0]
     STDOUT.binmode
     loop do
@@ -56,6 +58,10 @@ begin
         id = ids[pos]
         next
       end
+      if profile && generated.between?(1, 32)
+        active.each { |graph, ctx, _| graph.gpu_times(ctx).each { |name, ms| profile[name] += ms } }
+        profiled += 1
+      end
       id = active.last.last[graphs.last.output*4, 4].unpack1('L<')
       break if Citron::Vocab.eog?(vocab, id)
       STDOUT.write(Citron::Vocab.piece(vocab, id))
@@ -66,6 +72,10 @@ begin
       break if generated == limit
     end
     puts
+    if profiled.positive?
+      profile.sort_by { |_, ms| -ms }.each { |name, ms| warn '%-40s %8.3f ms' % [name, ms/profiled] }
+      warn '%-40s %8.3f ms' % ['total', profile.values.sum/profiled]
+    end
     warn 'prompt eval %d tokens in %.3f s' % [ids.size, first-ready] if first
     warn 'decode %.2f tokens/s over %d tokens' % [(generated-1)/(last-first), generated] if generated > 1
   end

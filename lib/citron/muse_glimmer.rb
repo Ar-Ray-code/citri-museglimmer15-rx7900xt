@@ -18,12 +18,30 @@ module Citron
       graphs << new(model, [], capacity, logits: true, greedy: greedy)
     end
 
+    def initialize(model, layers, *args, **kwargs)
+      @last_layer = layers.to_a.last
+      super
+      mark_independent_projections
+    end
+
     private
+
+    # Consecutive projections of one quantized input into separate outputs
+    # need no barrier between them.
+    def mark_independent_projections
+      @dispatches.each_cons(2) do |a, b|
+        next unless [a, b].all? { |kernel, _, _| kernel >= KERNELS.size }
+        pa, pb = a[2], b[2]
+        next unless pa[0, 2] == pb[0, 2] && pa[2] != pb[2] && pa[6].zero? && pb[6].zero?
+        a[3] = true
+      end
+    end
 
     def meta(key) = @model.metadata.fetch("muse-glimmer.#{key}")
     def input_width = @emb
     def extra_inputs = []
     def decode_shader = 'decode_muse'
+    def prepare_shader = 'prepare_muse'
     def tile_formats = TILES
     def variant_loader(shader) = shader == 'tile_matvec' ? :add_wave32_variant : super
 
@@ -36,10 +54,38 @@ module Citron
       arena[@ones*4, @emb*4] = [1.0].pack('e') * @emb if @ones
     end
 
-    def scaled_norm(x, name, eps)
-      out = alloc(@emb)
-      record(0, 1, 0, x, weight(name + '.weight').first, out, @emb, bits(eps))
-      out
+    def normalizer(x) = (@normalizer ||= {}).fetch(x, 0)
+
+    # Block sums of squares and the weighted, quantized input run in
+    # parallel. The projections apply the common RMS factor afterwards.
+    def prepared_norm(x, name, eps)
+      blocks = @emb / 32
+      weighted, qx, sums, inv = alloc(@emb), alloc(10 * blocks), alloc(blocks), alloc(1)
+      record(2, blocks, x, 0, 0, weight(name + '.weight').first, weighted, qx, sums)
+      record(0, 1, 12, sums, inv, blocks, @emb, bits(eps))
+      @quantized[weighted] = qx
+      (@normalizer ||= {})[weighted] = inv
+      [weighted, inv]
+    end
+
+    # Add a normalized branch [weighted, inverse] to the residual stream
+    # while preparing the next norm's input. Returns [residual, weighted].
+    def add_and_norm(residual, branch, name)
+      return [residual, prepared_norm(residual, name, rms_eps).first] unless branch
+      blocks = @emb / 32
+      h, weighted, qx, sums, inv = alloc(@emb), alloc(@emb), alloc(10 * blocks), alloc(blocks), alloc(1)
+      record(2, blocks, residual, branch.first, h, weight(name + '.weight').first, weighted, qx, sums, 0, branch.last)
+      record(0, 1, 12, sums, inv, blocks, @emb, @eps)
+      @quantized[weighted] = qx
+      (@normalizer ||= {})[weighted] = inv
+      [h, weighted]
+    end
+
+    def add_normalized(residual, branch)
+      weighted, inv = branch
+      y = alloc(@emb)
+      record(0, (@emb + 63) / 64, 10, residual, weighted, y, inv, @emb)
+      y
     end
 
     # llama.cpp RMS-normalizes the token embeddings without a weight.
@@ -52,18 +98,20 @@ module Citron
 
     def sliding?(layer) = meta('attention.sliding_window_pattern').fetch(layer) == 1
 
+    # A layer leaves its normalized FFN branch pending, so that the next
+    # layer's attention norm also adds it. The group's last layer adds it.
     def build_layer(x, layer)
       @layer = layer
       x = embedding_norm(x) if layer.zero?
-      attn = scaled_norm(attention(scaled_norm(x, 'attn_norm', rms_eps)), 'post_attention_norm', POST_NORM_EPS)
-      h = elementwise(4, x, attn, @emb)
-      y = scaled_norm(h, 'ffn_norm', rms_eps)
+      h, y = add_and_norm(x, @pending, 'attn_norm')
+      h, y = add_and_norm(h, prepared_norm(attention(y), 'post_attention_norm', POST_NORM_EPS), 'ffn_norm')
       ffn = fused_projection(y, weight('ffn_gate.weight'), second: weight('ffn_up.weight'))
-      ffn = scaled_norm(matrix('ffn_down', ffn), 'post_ffw_norm', POST_NORM_EPS)
-      @checkpoints[layer] = elementwise(4, h, ffn, @emb)
+      @pending = prepared_norm(matrix('ffn_down', ffn), 'post_ffw_norm', POST_NORM_EPS)
+      return h unless layer == @last_layer
+      @checkpoints[layer] = add_normalized(h, @pending)
     end
 
-    def head_input(x) = scaled_norm(x, 'output_norm', rms_eps)
+    def head_input(x) = prepared_norm(x, 'output_norm', rms_eps).first
     def rms_eps = meta('attention.layer_norm_rms_epsilon')
 
     def attention(x)
@@ -78,13 +126,17 @@ module Citron
       raise ArgumentError, 'contexts beyond the sliding window are not supported yet' if sliding && @capacity > meta('attention.sliding_window')
       rot = sliding ? meta('rope.dimension_count') : 0
       freq = sliding ? meta('rope.freq_base_swa') : meta('rope.freq_base')
+      blocks = kvheads * dim / 32
+      # Only the K cache write depends on another of these four ops.
+      vc = write_attention_cache(v, blocks, dim)
+      @dispatches.last[3] = true
       qrot, krot = [[q, heads, 'q'], [k, kvheads, 'k']].map do |vec, n, name|
         y = alloc(dim * n)
         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, dim, dim, rot, @position, @eps, bits(freq))
         y
       end
-      blocks = kvheads * dim / 32
-      kc, vc = [krot, v].map { |vec| write_attention_cache(vec, blocks, dim) }
+      @dispatches[-2][3] = true
+      kc = write_attention_cache(krot, blocks, dim)
       tiles = (@capacity + 15) / 16
       stride = heads * tiles * (dim + 2)
       partial = attention_workspace(stride, 1)
