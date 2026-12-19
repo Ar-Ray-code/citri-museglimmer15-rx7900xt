@@ -13,23 +13,52 @@ Branch `muse-glimmer` at `587a3a3`, Meta's drafter, greedy, 200 output tokens, a
 | prose-high | 71.5 | 81.5 | 83.3 | 94.6 | 2.80 |
 | prose-low | 68.1 | 79.9 | 86.4 | 76.5 | 2.21 |
 
-Since `a101f21` verification computes each projection as decode does, so the greedy texts diverge from earlier runs' at near-ties and the tokens per round change with them (math-high 6.22 to 5.53, prose-low 2.80 to 2.21); the time per round is the comparable figure. A round reads the target's 14.9 GB of weights once and the drafter's 2.47 GB once, about 22.3 ms at 780 GB/s. It takes about 29.9 ms: drafting 5.9 ms and verification 23.0-24.1 ms (26.6 ms at `5ca19b3`). `CITRON_PROFILE_VERIFY_WIDTH=8` times one width's dispatches (plain `CITRON_PROFILE` times decode).
+Since `a101f21` verification computes each projection as decode does, so the greedy texts diverge from earlier runs' at near-ties and the tokens per round change with them (math-high 6.22 to 5.53, prose-low 2.80 to 2.21); the time per round is the comparable figure.
 
-Verification at width 8 and 2,000 positions, per layer (timestamps; 52 layers, about 460 us each):
+### Roofline
 
-| Step | Time | Floor | Limit |
+A plain read kernel (each thread loads 4, 8 or 16 bytes per step, 256-thread workgroups, 30-150 MB per dispatch over 2.4 GB of random data, so nothing is reused from the Infinity Cache) streams 880-913 GB/s: about 1 us per dispatch plus 885 GB/s per byte. `diagnostics/bench-read-bandwidth --repeat 8 --sweep` gives up to 880 GB/s (lane stride 4 B). This replaces the 740-780 GB/s used before, which timed one dispatch together with its 80 us submission and readback. A round reads the target's 14.92 GB of weights and the drafter's 2.46 GB once: **19.6 ms at 885 GB/s**. At 30470c0 a math-low round takes about 30.9 ms: verification 23.6, drafting 6.6 and feature transfer 0.75.
+
+### How it is measured
+
+Timestamps around each dispatch distort small ops. A dependent empty dispatch costs 0.6 us without them and 1.2-2 us with them, and the first op after a large projection shows 5-9 us because the timestamps charge it with the projection's drain; uninstrumented, an empty op after a 150 MB stream adds under 1 us. (The previous version of this section blamed evicted code and parameters; the same pipeline that had just run shows the same 5 us, so that was wrong.) Each component below is therefore the drop in uninstrumented time when its dispatches are removed from the schedule. The parts add up to the measured total, and removing every dispatch leaves the fixed host and submission cost.
+
+### Verification, width 8, 2,000 positions: 24.08 ms
+
+| Component | Measured | Floor at 885 GB/s | Limit |
 | --- | ---: | ---: | --- |
-| gate+up (`muse_verify_rows_swiglu8`, 150 MB) | 205 us | 184 us | arithmetic not hidden behind the loads |
-| ffn_down (75 MB) | 99 us | 92 us | same |
-| Q, K, V and gate, overlapping (32.6 MB) | 47 us | 40 us | ramp and tail |
-| attn_output (15 MB) | 24 us | 19 us | ramp and tail |
-| attention (sliding window) | 21 us | about 3 us | latency (88 workgroups) |
-| op 34 (SwiGLU output quantization) | 10.9 us | | latency after a cache-evicting stream |
-| norm units (3 per layer) | 10.8 + 3.4 + 6.3 us | | same |
-| op 13 (attention merge) | 8.1 us | | latency |
-| rotary and cache writes | 6.4 us | | latency |
+| gate+up (`muse_verify_rows_swiglu8`, 7.78 GB) | 10.62 ms | 8.79 ms | load pattern and arithmetic (below) |
+| ffn_down (3.89 GB) | 5.24 ms | 4.39 ms | same |
+| Q, K, V and gate, overlapping (1.69 GB) | 2.54 ms | 1.91 ms | same, plus about 5 us per dispatch |
+| attn_output (0.80 GB) | 1.24 ms | 0.90 ms | same |
+| output head (0.76 GB) | 1.05 ms | 0.85 ms | same |
+| attention, 39 sliding + 13 full layers | 1.02 ms | | dependent latency |
+| norm units (3 per layer) | 0.85 ms | | dependent latency |
+| op 34, op 13, rotary, cache, input and head ops | 1.15 ms | | dependent latency |
+| host and submission (all dispatches removed) | 0.37 ms | | |
+| **Sum** | **24.07 ms** | **16.9 ms** | |
 
-Floors are what the projection kernel's loads alone take (813 GB/s on the FFN shapes; `diagnostics/bench-muse-matrix` with the arithmetic removed). The output head reads its 757 MB at 796 GB/s.
+The projections run at 79% of the floor. Ablating `muse_verify_rows` on ffn_down (`diagnostics/bench-muse-matrix`, 16 layers rotated, less the 4 us share of its submission): a plain stream of the same bytes takes 85.6 us, the kernel's weight loads alone 89 us, with the activations staged 91 us, and the whole kernel 101 us. So the main loss is arithmetic that is not hidden behind the loads, about 11 us; SwiGLU's two interleaved matrices also lose about 14 us to their load pattern. Hypotheses tested and rejected: concurrent row streams (a workgroup's eight rows placed next to each other changed nothing), the width of each load (one 16-byte load per lane instead of four 4-byte ones changed nothing), and the grid's partial last round (launching one round of workgroups that loop over row groups is slower: 108 us with 554 workgroups, 117 us with 277). Fewer waves are slower, so the limit is how much load latency the resident waves hide: each wave uses 120 registers (12 waves per SIMD), prefetches one chunk, and spends about 300 vector instructions per chunk between its loads.
+
+The small ops move almost no data. About 600 dependent dispatches per verification each pay a 0.6 us barrier plus their own serial latency, and memory is idle while they run.
+
+### Drafter: 4.60 ms on the GPU, about 2 ms more on the host per round
+
+| Component | Measured | Floor at 885 GB/s | Limit |
+| --- | ---: | ---: | --- |
+| output head (target's, 756 MB, 8 rows) | 1.15 ms | 0.86 ms | `muse_verify_int8` at 658 GB/s |
+| gate+up, 5 layers (748 MB, 16 rows) | 1.14 ms | 0.85 ms | `muse_verify_swiglu` at 656 GB/s |
+| ffn_down, 5 layers (374 MB) | 0.61 ms | 0.42 ms | 613 GB/s |
+| BF16 conv projections (222 MB) | 0.31 ms | 0.25 ms | 714 GB/s |
+| fc (125 MB), attn_output, Q/K/V | 0.40 ms | 0.40 ms | |
+| op 0 (norm, one workgroup for 16 rows) | 0.18 ms | | serial |
+| other small ops | 0.57 ms | | dependent latency |
+| submission, with a fixed 2.1 MB feature copy | 0.30 ms | | copies 16 rows whatever is committed |
+| **GPU run** | **4.60 ms** | **2.78 ms** | |
+
+The host adds about 0.4 ms of Ruby work per forecast, about 0.6 ms of proposal selection, and 0.75 ms to copy the committed rows' features from the verifier through the host. Main's Qwen4 drafter binds the target's feature taps to the drafter, queues the injection with the forecast and copies only what it needs.
+
+### Changes
 
 - `a101f21`, `006fe35`: `muse_verify_rows` reads compact tiles as decode's `tile_matvec` does (lane l takes block l of each chunk, whole lines per load) and computes blocks as `quant_dot` does, with two rows per wave sharing each activation block, the workgroup's activations staged in shared memory, and each chunk's weight words loading during the previous chunk's arithmetic. The block factors round with one binary16 multiply (RoundingModeRTE). Its dot products run on the vector units, which bind at 16 rows, so the drafter keeps `muse_verify_int8` (its matrix products).
 - `587a3a3`: the query, key, value and gate projections of one input run without barriers between them (66 to 47 us per layer).
@@ -40,8 +69,6 @@ Floors are what the projection kernel's loads alone take (813 GB/s on the FFN sh
 - `697e744`, `87f3d9e`: the SwiGLU output's quantization takes each token's maximum from atomic maxima (op 34).
 - `d492488`, `a9a4b33`: the drafter's BF16 tensors on FP16 matrix instructions, its RMS norm, and its output head on `muse_verify_int8`.
 - `13f680e` keeps an unjoined op's operands live until the next barrier.
-
-Limits. The small ops move almost no data. An empty op 34 still takes 9.6 us after the SwiGLU projection, which streams more than the Infinity Cache holds and evicts the next ops' code and parameters: with non-temporal weight loads it takes 6.9 us (the norm after ffn_down 10.8 to 6.4 us), but the projections slow down more (ffn_down 99 to 125 us). An attention kernel that merged its own splits in its last workgroup was slower (31.3 against 26.8 ms of verification).
 
 ## Muse Glimmer 1.5 prefill on the RX 7900 XTX
 
