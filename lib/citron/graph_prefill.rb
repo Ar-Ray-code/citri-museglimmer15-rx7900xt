@@ -13,7 +13,7 @@ module Citron
         label = if kernel.zero?
                   {14=>'cache staging',16=>'activation staging',17=>'projection reduction',
                    20=>'convolution state'}.fetch(params.unpack1('L'),'other')
-                elsif %w[decode_qwen4_prompt decode_qwen4_prompt_strided].include?(shader)
+                elsif %w[decode_qwen4_prompt decode_qwen4_prompt_strided decode_muse_prompt decode_muse_prompt_strided].include?(shader)
                   address = params.unpack1('L')
                   op = @shared_opcodes&.[](address) || params_buffer.unpack1('L',offset:(address-base/16)*64)
                   "prompt op #{op}"

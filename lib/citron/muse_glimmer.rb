@@ -66,8 +66,10 @@ module Citron
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu qwen4_backbone_wmma tile_prompt qwen4_verify_partial].freeze
     def build_prompt_schedule
+      # Each schedule (the prompt batch, verification widths) fuses its own.
+      @fused_stats = {}
       super
       return if ENV['CITRON_JOIN_ALL'] == '1'
       @prompt_dispatches.each_cons(2) do |a, b|
@@ -111,7 +113,7 @@ module Citron
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
+    WAVE32 = %w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full].freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -124,7 +126,7 @@ module Citron
     # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
     # Op 10 reads the residual, the weighted branch and the branch's RMS
     # factor; the head ops read and write their own rows.
-    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6],
+    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 30 => [1,2],
                     28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
@@ -158,6 +160,25 @@ module Citron
         @prompt_dispatches << [matrix, args.pack('L16'), rows/128, @batch/128]
         return
       end
+      # The FFN's gate and up products, SwiGLU and the statistics of its
+      # quantization run as one kernel; the op 26 that follows is dropped.
+      # Temporaries recur across layers: pair the projection with the op 26
+      # that follows it.
+      sequence = prompt_operations
+      at = sequence.index { |op| op[2].equal?(args) }
+      stats_op = at && sequence[at+1..].find { |k, _, a| k.is_a?(Integer) && k.zero? && a[1] == args[2] }
+      stats_op = nil unless stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
+      # Placement sees op 26's statistics live from op 26 on, so the kernel
+      # writes them to a prompt-only buffer, which the op 30 after op 26
+      # reads instead.
+      if shader == 'muse_matrix_int8' && stats_op && ENV['CITRON_MUSE_SWIGLU'] != '0'
+        stats = @swiglu_stats.fetch(rows)
+        params = args.dup
+        params[10], params[11] = stats, @strides.fetch(stats)
+        @prompt_dispatches << [prompt_kernel('muse_matrix_swiglu', [first, 0]), params.pack('L16'), rows/64, @batch/128]
+        @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
+        return
+      end
       gate, up = @gate_up_rows.fetch(rows)
       [[gate, args[4]], [up, args[5]]].each do |out, weight|
         params = args.dup
@@ -165,6 +186,19 @@ module Citron
         @prompt_dispatches << [matrix, params.pack('L16'), rows/128, @batch/128]
       end
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
+    end
+
+    def prompt_op(kernel, groups, args, first, count)
+      if kernel.zero? && (fused = @fused_stats&.[](args.object_id))
+        @redirected_stats = fused
+        return
+      end
+      if kernel.zero? && args[0] == 30 && @redirected_stats&.first == args[1]
+        args = args.dup
+        args[1] = @redirected_stats.last
+        @redirected_stats = nil
+      end
+      super
     end
 
     # Matrix prompt attention covers a sliding-window ring in one split and
@@ -187,6 +221,7 @@ module Citron
     # the prompt-only buffers before scheduling.
     def prepare_prompt_workspace
       @gate_up_rows = {}
+      @swiglu_stats = {}
       @prompt_partials = {}
       @dispatches.each do |kernel, _, args|
         next unless kernel.is_a?(Integer)
@@ -203,6 +238,7 @@ module Citron
         elsif kernel >= KERNELS.size && !args[5].zero?
           rows = args[9]
           @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
+          @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
         end
       end
     end
@@ -266,25 +302,29 @@ module Citron
 
     # The model's activation quantization (int8, one scale per token) of a
     # norm's output, after adding a normalized branch to the residual stream
-    # (op 26 statistics, op 27 quantization). Returns [residual, Q8 input];
+    # (op 26 block statistics, op 30 the token's scale, op 27 quantization). Returns [residual, Q8 input];
     # the Q8 input stands for the normalized vector in the projections.
     def input_norm(x, branch, name)
+      raise ArgumentError, "quantized widths must be multiples of 256, not #{@emb}" unless (@emb % 256).zero?
       blocks = @emb / 32
       h = branch ? alloc(@emb) : 0
       stats, qx = alloc(2 * blocks), alloc(10 * blocks)
       b, factor = branch || [0, 0]
       norm_weight = weight(name + '.weight').first
-      record(0, (@emb + 63) / 64, 26, x, b, factor, h, norm_weight, stats)
-      record(0, (@emb + 63) / 64, 27, x, b, factor, norm_weight, stats, qx, blocks, @eps, @emb)
+      record(0, @emb / 256, 26, x, b, factor, h, norm_weight, stats)
+      record(0, 1, 30, stats, scale = alloc(2), blocks, @eps, @emb)
+      record(0, @emb / 256, 27, x, b, factor, norm_weight, scale, qx)
       @quantized[qx] = qx
       [branch ? h : x, qx]
     end
 
     # The model's activation quantization of a projection input.
     def quantize_input(x, cols)
+      raise ArgumentError, "quantized widths must be multiples of 256, not #{cols}" unless (cols % 256).zero?
       stats, qx = alloc(2 * cols / 32), alloc(10 * cols / 32)
-      record(0, (cols + 63) / 64, 26, x, 0, 0, 0, 0, stats)
-      record(0, (cols + 63) / 64, 27, x, 0, 0, 0, stats, qx, cols / 32, 0, cols)
+      record(0, cols / 256, 26, x, 0, 0, 0, 0, stats)
+      record(0, 1, 30, stats, scale = alloc(2), cols / 32, 0, cols)
+      record(0, cols / 256, 27, x, 0, 0, 0, scale, qx)
       qx
     end
 

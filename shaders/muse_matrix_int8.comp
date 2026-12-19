@@ -3,6 +3,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -18,13 +19,21 @@
 // the weights' codes as int8 rows, and the activation codes copied from the
 // Q8 blocks as token rows. The accumulator layout (element i of lane
 // l: row 2i+l/16, column l%16) is checked at startup; a mismatch writes NaN.
-layout(local_size_x=256) in;
+//
+// SWIGLU builds the FFN's gate and up products in one: a workgroup's rows
+// alternate sixteen gate rows (weights a) and the same sixteen up rows
+// (weights b), so that a lane holds both values of an output, and it
+// writes silu(gate)*up for 64 rows with the statistics op 26 would write
+// for them (sum of squares and absolute maximum per 32 values; p.stats,
+// p.stats_stride words per token).
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride; } p;
 #include "private_words.glsl"
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 #define ROWS 128
 #define TOKENS 128
+#define THREADS 256
+layout(local_size_x=THREADS) in;
 #define GROUP 256
 #define STAGE 128
 // Rows of 128 int8 codes (eight 16-byte units), padded by one unit against
@@ -36,6 +45,24 @@ shared vec2 factors[ROWS];
 // Sum of each token's codes over the group.
 shared int totals[TOKENS];
 shared int32_t layout_probe[256];
+#ifdef SWIGLU
+#define OUT_ROWS (ROWS/2)
+// Each row group's per-token partial statistics.
+shared vec2 partial_stats[4][TOKENS];
+#else
+#define OUT_ROWS ROWS
+#endif
+
+// The weight row staged at row r of a workgroup's first row row0.
+uint weight_row(uint row0,uint r,out uint base) {
+#ifdef SWIGLU
+    base=(r%32)<16 ? p.a : p.b;
+    return row0/2+(r/32)*16+r%16;
+#else
+    base=p.a;
+    return row0+r;
+#endif
+}
 
 // FP16 rounding with ties to even, as compact_dot.glsl's half_round.
 vec2 half_round(vec2 values) {
@@ -57,13 +84,17 @@ struct Staged { uvec4 weights[2]; uvec3 meta[2]; uvec4 x[2][2]; };
 void fetch(uint row0,uint token0,uint blocks,uint s,out Staged d) {
     uint tid=gl_LocalInvocationIndex;
     [[unroll]] for(uint r=0;r<2;r++) {
-        uint i=tid+256*r, row=i/4, part=i%4, idx=(row0+row)*blocks+s*4+part;
-        uint tile=p.a+(idx/32)*144, lane=idx%32;
+        uint i=tid+THREADS*r, row=i/4, part=i%4, base;
+        uint idx=weight_row(row0,row,base)*blocks+s*4+part;
+        uint tile=base+(idx/32)*144, lane=idx%32;
         d.weights[r]=uvec4(private_words[tile+lane],private_words[tile+32+lane],private_words[tile+64+lane],private_words[tile+96+lane]);
         // Threads of part 0 carry the super-block's metadata.
         uint meta=tile+128+4*(lane/8);
         if(part==0) d.meta[r]=uvec3(private_words[meta],private_words[meta+1],private_words[meta+2]);
-        uint token=i/4, at=p.qx+((token0+token)*blocks+s*4+part)*10+1;
+    }
+    [[unroll]] for(uint r=0;r<2;r++) {
+        uint i=tid+THREADS*r, token=i/4, part=i%4;
+        uint at=p.qx+((token0+token)*blocks+s*4+part)*10+1;
         d.x[r][0]=uvec4(w[at],w[at+1],w[at+2],w[at+3]);
         d.x[r][1]=uvec4(w[at+4],w[at+5],w[at+6],w[at+7]);
     }
@@ -79,14 +110,17 @@ void store(uint token0,uint blocks,uint s,Staged d) {
         totals[tid]=total;
     }
     [[unroll]] for(uint r=0;r<2;r++) {
-        uint i=tid+256*r, row=i/4, part=i%4;
+        uint i=tid+THREADS*r, row=i/4, part=i%4;
         uvec4 low=d.weights[r]&0x0f0f0f0fu, high=(d.weights[r]>>4)&0x0f0f0f0fu;
         codes[row*STRIDE+2*part]=uvec4(low.x,high.x,low.y,high.y);
         codes[row*STRIDE+2*part+1]=uvec4(low.z,high.z,low.w,high.w);
         if(first && part==0)
             factors[row]=half_round(unpackHalf2x16(d.meta[r].x)*vec2(d.meta[r].y&63u,-int(d.meta[r].z&63u)));
-        activations[row*STRIDE+2*part]=d.x[r][0];
-        activations[row*STRIDE+2*part+1]=d.x[r][1];
+    }
+    [[unroll]] for(uint r=0;r<2;r++) {
+        uint i=tid+THREADS*r, token=i/4, part=i%4;
+        activations[token*STRIDE+2*part]=d.x[r][0];
+        activations[token*STRIDE+2*part+1]=d.x[r][1];
     }
 }
 
@@ -99,7 +133,7 @@ void main() {
     uint wave_row=(wave/2)*32, wave_token=(wave%2)*64;
     uint blocks=p.cols/32, stages=p.cols/STAGE;
 
-    layout_probe[tid]=int32_t(tid);
+    for(uint i=tid;i<256;i+=THREADS) layout_probe[i]=int32_t(i);
     barrier();
     bool expected;
     {
@@ -144,6 +178,32 @@ void main() {
     }
     // Scale by each token's activation scale and write token-major rows.
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+#ifdef SWIGLU
+    uint out0=row0/2+(wave/2)*16;
+    [[unroll]] for(uint c=0;c<4;c++) {
+        uint column=wave_token+16*c+lane%16, t=token0+column;
+        float xs=uintBitsToFloat(w[p.qx+t*blocks*10]);
+        float ss=0, peak=0;
+        [[unroll]] for(uint i=0;i<8;i++) {
+            float gate=acc[0][c][i]*xs, up=acc[1][c][i]*xs;
+            float h=gate/(1.0+exp(-gate))*up+poison;
+            w[p.outvec+t*p.rows+out0+2*i+lane/16]=floatBitsToUint(h);
+            ss+=h*h;
+            peak=max(peak,abs(h));
+        }
+        ss+=subgroupShuffleXor(ss,16);
+        peak=max(peak,subgroupShuffleXor(peak,16));
+        if(lane<16) partial_stats[wave/2][column]=vec2(ss,peak);
+    }
+    barrier();
+    {
+        uint block=tid/TOKENS, column=tid%TOKENS;
+        vec2 x=partial_stats[2*block][column], y=partial_stats[2*block+1][column];
+        uint at=p.stats+(token0+column)*p.stats_stride+2*(row0/64+block);
+        w[at]=floatBitsToUint(x.x+y.x);
+        w[at+1]=floatBitsToUint(max(x.y,y.y));
+    }
+#else
     [[unroll]] for(uint c=0;c<4;c++) {
         uint t=token0+wave_token+16*c+lane%16;
         float xs=uintBitsToFloat(w[p.qx+t*blocks*10]);
@@ -154,4 +214,5 @@ void main() {
             w[p.outvec+t*p.rows+row]=floatBitsToUint(v);
         }
     }
+#endif
 }

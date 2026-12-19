@@ -453,41 +453,51 @@ float half_rtne(float v) {
 // round to nearest even, clamp to +-127. The Q8 block layout repeats the
 // token's scale in each block. Op 26 writes per-block statistics of the
 // value x (+ branch * branch factor): the sum of squares and the absolute
-// maximum after an optional norm weight. Op 27 reduces them in every
-// workgroup and writes the Q8 blocks of x * weight * RMS factor (or of x
-// alone without a weight and epsilon).
+// maximum after an optional norm weight. Op 30 reduces them once per token
+// to the RMS factor and the scale, and op 27 writes the Q8 blocks of
+// x * weight * RMS factor (or of x alone without a weight and epsilon).
 // 26: a x, b branch or 0, c branch factor word, d residual out or 0,
 //     e norm weight or 0, f statistics (two words per block).
+// 30: a statistics, b factor and scale (two words), c blocks,
+//     d epsilon (0: no norm), e width.
 // 27: a x, b branch or 0, c branch factor word, d norm weight or 0,
-//     e statistics, f Q8 out, g blocks, h epsilon (0: no norm), i width.
+//     e factor and scale, f Q8 out.
 float quantized_value(uint i) {
     float v=readf(p.a+i);
     if(p.b!=0) v+=readf(p.b+i)*readf(p.c);
     return v;
 }
+// Ops 26 and 27 cover 256 values per workgroup.
 void quant_stats() {
-    uint i=row*64+lane;
-    float v=quantized_value(i);
-    if(p.d!=0) put(p.d+i,v);
-    float y=p.e!=0 ? v*readf(p.e+i) : v;
-    float ss=subgroupClusteredAdd(v*v,32), peak=subgroupClusteredMax(abs(y),32);
-    if(lane%32==0) { put(p.f+2*(i/32),ss); put(p.f+2*(i/32)+1,peak); }
+    for(uint k=0;k<4;k++) {
+        uint i=row*256+k*64+lane;
+        float v=quantized_value(i);
+        if(p.d!=0) put(p.d+i,v);
+        float y=p.e!=0 ? v*readf(p.e+i) : v;
+        float ss=subgroupClusteredAdd(v*v,32), peak=subgroupClusteredMax(abs(y),32);
+        if(lane%32==0) { put(p.f+2*(i/32),ss); put(p.f+2*(i/32)+1,peak); }
+    }
 }
-void quantize_token() {
+void quant_scale() {
     float total=0, peak=0;
-    for(uint j=lane;j<p.g;j+=64) { total+=readf(p.e+2*j); peak=max(peak,readf(p.e+2*j+1)); }
+    for(uint j=lane;j<p.c;j+=64) { total+=readf(p.a+2*j); peak=max(peak,readf(p.a+2*j+1)); }
     total=sum64(total);
     peak=max64(peak);
-    float inverse=p.h!=0 ? inversesqrt(total/float(p.i)+uintBitsToFloat(p.h)) : 1.0;
-    float scale=half_rtne(max(inverse*peak/127.0,1.0/16777216.0));
-    uint i=row*64+lane;
-    float y=quantized_value(i)*(p.d!=0 ? readf(p.d+i) : 1.0)*inverse;
-    int code=clamp(int(roundEven(y/scale)),-127,127);
-    int sum=subgroupClusteredAdd(code,32);
-    uint q=p.f+(i/32)*10, bits=uint(code)&255u;
-    uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
-    if(lane%32==0) { put(q,scale); w[q+9]=uint(sum); }
-    if(lane%4==0) w[q+1+(lane%32)/4]=packed;
+    float inverse=p.d!=0 ? inversesqrt(total/float(p.e)+uintBitsToFloat(p.d)) : 1.0;
+    if(lane==0) { put(p.b,inverse); put(p.b+1,half_rtne(max(inverse*peak/127.0,1.0/16777216.0))); }
+}
+void quantize_token() {
+    float inverse=readf(p.e), scale=readf(p.e+1);
+    for(uint k=0;k<4;k++) {
+        uint i=row*256+k*64+lane;
+        float y=quantized_value(i)*(p.d!=0 ? readf(p.d+i) : 1.0)*inverse;
+        int code=clamp(int(roundEven(y/scale)),-127,127);
+        int sum=subgroupClusteredAdd(code,32);
+        uint q=p.f+(i/32)*10, bits=uint(code)&255u;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(lane%32==0) { put(q,scale); w[q+9]=uint(sum); }
+        if(lane%4==0) w[q+1+(lane%32)/4]=packed;
+    }
 }
 // Sliding-window K/V: values rounded to BF16 with ties to even, as the
 // model's spec stores them, held exactly in FP16 (saturating at 65504) so
@@ -579,6 +589,7 @@ void execute_token() {
     case 24: block_convolution(); break;
     case 26: quant_stats(); break;
     case 27: quantize_token(); break;
+    case 30: quant_scale(); break;
     case 28: cache_bf16(); break;
     case 29: cache_q4(); break;
     case 32: top_candidates(); break;
