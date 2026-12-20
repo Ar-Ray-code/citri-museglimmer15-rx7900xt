@@ -1,24 +1,26 @@
 # Citron with Muse Glimmer 1.5 on the RX 7900 XTX
 
-These measurements use the `muse-glimmer` branch on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
+These measurements were taken on the `muse-glimmer` branch, from which this engine repository was split, on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
 
 ## Build and use
 
-Build as on main (`rake`, and `rake diagnostics` for the benchmark tools). The pinned llama.cpp checkout merges upstream for the `muse-glimmer-1.5` projector type, while keeping its memory-mapped projector weights.
+Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned llama.cpp checkout merges upstream for the `muse-glimmer-1.5` projector type, while keeping its memory-mapped projector weights. The `citron` command comes from the core repository, checked out next to this one (see the README).
 
 ```sh
-bin/citron --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+../citron/bin/citron -I lib -e MuseGlimmer15/RX7900XTX -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf < prompt.txt
-bin/citron --listen 127.0.0.1:8080 --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+../citron/bin/citron -I lib -e MuseGlimmer15/RX7900XTX --listen 127.0.0.1:8080 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
 ```
 
-- Plain text becomes one user turn in the chat template's format. `--reasoning low|medium|high|xhigh` sets the reasoning strength (8, 32, 256 or 512; default xhigh). Temperature, top-p and top-k default to the GGUF's (1.0, 0.95 and 64).
+`bin/citron-engine` takes the same model and sampling options for one generation with timings; `bin/citron-bench` runs it.
+
+- Plain text on stdin becomes one user turn in the chat template's format. `--reasoning low|medium|high|xhigh` sets the reasoning strength (8, 32, 256 or 512; default xhigh). Temperature, top-p and top-k default to the GGUF's (1.0, 0.95 and 64).
 - `--draft` decodes with DFlash2 at width 8 and a 0.35 confidence cutoff, greedy or sampled.
 - The server renders chats as the GGUF chat template does (checked byte for byte against jinja2 on the template): the system message with the reasoning strength, tool definitions and recipients. Messages the model sends to `self` become `reasoning_content`, those to `commentary` and `user` become `content`, and messages to a tool are parsed as `<atem:function_calls>` into `tool_calls`. A request sets `reasoning_effort`, also through `chat_template_kwargs`; `enable_thinking` is ignored, as the template ignores it.
 - Sessions stay in the prompt cache as on main. A checkpoint holds the sliding-window rings of the target and the drafter's K/V rings; full-attention K/V stay on the GPU by position.
 - With `--mmproj`, an image part becomes its embeddings between `<|image_start|>` and `<|image_end|>`, as llama.cpp's mtmd places Muse Glimmer images, at consecutive positions.
-- `--langfix` and `--looped` are Qwen4 adapters and are rejected. Adaptive DFlash2 verification (`--dflash2-adaptive`) is not offered: verification costs nearly the same at every width (21.7 ms for one row, 24.0 ms for eight at 2,000 positions), and on the six prompts below it moved the average from 136.2 to 137.7 tokens/s while changing every output.
+- The Qwen4 adapters (`--langfix`, `--looped`) are not part of this engine. Adaptive DFlash2 verification (`--dflash2-adaptive`) is not offered: verification costs nearly the same at every width (21.7 ms for one row, 24.0 ms for eight at 2,000 positions), and on the six prompts below it moved the average from 136.2 to 137.7 tokens/s while changing every output.
 
 ## Strata's frozen prompts
 

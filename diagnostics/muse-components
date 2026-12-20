@@ -15,8 +15,8 @@
 # The context holds POSITIONS tokens (default 2000) of TEXT (default
 # benchmark.md, repeated as needed). LIST=1 prints each schedule's dispatch
 # labels and counts instead; DROP=label[,label] (or all) times one removal.
-require_relative '../lib/citron/muse_speculative'
-require_relative '../lib/citron/native'
+require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/muse_speculative'
+require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/native'
 
 module Citron
   module ComponentDrop
