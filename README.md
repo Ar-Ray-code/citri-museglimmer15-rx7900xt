@@ -46,20 +46,4 @@ citri -I lib --engine MuseGlimmer15/RX7900XTX --listen
 
 `-I lib` adds this checkout to the launcher's load path. `rake test` runs the tests. `bin/citri-engine` runs one generation with timings, for benchmarks and profiling, and `bin/citri-bench` uses it ([how to build and run them](benchmark-muse-glimmer.md#build-and-use)). `rake gem` builds the gem from the checkout.
 
-## RX 7900 XT (20 GB) Support
-
-This fork of [kazuho/citri-museglimmer15-rx7900xtx](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) adds lossless VRAM optimizations that allow the full **262,144-token context with DFlash2 and the CPU vision projector** to fit within the **20 GiB VRAM** of an AMD Radeon RX 7900 XT while preserving bit-identical outputs and keeping all default settings of `MuseGlimmer15/RX7900XTX` unchanged:
-
-- **Shared output head (`binding=6`)**: The DFlash2 drafter reads the target's 756 MB `output.weight` directly from the target head buffer via `muse_verify_rows8_shared.spv` instead of allocating a duplicate copy (`CITRI_SHARE_HEAD=0` disables).
-- **Prompt/verification workspace pooling**: Removes unused `verify_stats`, allocates fallback `gate_up_rows` only when fused SwiGLU is disabled, pools attention partial buffers and verification peak buffers across schedules, and sizes sliding-window ring slack to the active prefill batch.
-- **Zero-reload server mode**: Keeps `candidates=64` across greedy and sampled requests (slicing to `top_k` on host) and adds `--enable-preload`, `--prefill-batch`, `--dflash2-width`, and `--dflash2-confidence`.
-
-Run with the RX 7900 XT default (`--prefill-batch 384`, ~18.99 GiB device arenas / ~19.5 GiB total VRAM with ~960 MiB headroom):
-
-```sh
-citri -I lib --engine MuseGlimmer15/RX7900XT --listen --enable-preload
-```
-
-Measured on one RX 7900 XT (20 GiB, 84 CUs, 722.8 GB/s) at 262,144 context with DFlash2 + CPU vision:
-- **Prefill**: 1,070 tok/s (10K), 1,083 tok/s (25K, `batch=384`) / 1,093 tok/s (`batch=512`), 976 tok/s (75K), 869 tok/s (105K)
-- **Decode (DFlash2)**: 65.3 tok/s (Japanese, greedy), 101.7 tok/s (Python code, greedy), 112.2 tok/s at 105K depth
+See [RX7900XT.md](RX7900XT.md) for RX 7900 XT (20 GB) usage and measurements.
