@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
 # Greedy Muse Glimmer completion of a raw prompt, for checks against
-# diagnostics/reference-logits (see CITRON_LOGITS below).
-require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/muse_glimmer'
-require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/native'
+# diagnostics/reference-logits (see CITRI_LOGITS below).
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer'
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/native'
 
 def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
@@ -16,28 +16,28 @@ def with_groups(groups, active = [], &work)
   end
 end
 
-# CITRON_LOGITS=PATH writes each prompt position's final logits as float32
+# CITRI_LOGITS=PATH writes each prompt position's final logits as float32
 # rows, for comparison with diagnostics/reference-logits.
 abort "usage: #{$0} MODEL.gguf PROMPT.txt MAX_OUTPUT_TOKENS" unless ARGV.size == 3
 path, prompt, limit = ARGV
 limit = Integer(limit)
-# CITRON_LOGITS_FROM skips the rows of earlier positions.
-dump = ENV['CITRON_LOGITS'] && File.open(ENV['CITRON_LOGITS'], 'wb')
-dump_from = Integer(ENV.fetch('CITRON_LOGITS_FROM', 0))
+# CITRI_LOGITS_FROM skips the rows of earlier positions.
+dump = ENV['CITRI_LOGITS'] && File.open(ENV['CITRI_LOGITS'], 'wb')
+dump_from = Integer(ENV.fetch('CITRI_LOGITS_FROM', 0))
 start = clock
-model = Citron::Engine::MuseGlimmer15::RX7900XTX::GGUF.new(path)
+model = Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF.new(path)
 abort 'expected muse-glimmer' unless model.metadata['general.architecture'] == 'muse-glimmer'
-vocab = Citron::Engine::MuseGlimmer15::RX7900XTX::Vocab.open(path)
-rows = Citron::Engine::MuseGlimmer15::RX7900XTX::Weights::MappedRows.new(path, model.tensors.fetch('token_embd.weight'))
+vocab = Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.open(path)
+rows = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights::MappedRows.new(path, model.tensors.fetch('token_embd.weight'))
 begin
-  ids = Citron::Engine::MuseGlimmer15::RX7900XTX::Vocab.tokens(vocab, File.binread(prompt))
+  ids = Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.tokens(vocab, File.binread(prompt))
   capacity = ids.size + limit
   # Prefill runs whole batches up to the last prompt token (or the first
   # dumped position); the final batch repeats its last position.
   prefill = dump ? [dump_from, ids.size-1].min : ids.size-1
-  batch = Integer(ENV.fetch('CITRON_PREFILL_BATCH', prefill >= 128 ? 512 : 1))
+  batch = Integer(ENV.fetch('CITRI_PREFILL_BATCH', prefill >= 128 ? 512 : 1))
   prefill = 0 if batch == 1
-  graphs = Citron::Engine::MuseGlimmer15::RX7900XTX::MuseGlimmer.groups(model, capacity, greedy: !dump, batch: batch)
+  graphs = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseGlimmer.groups(model, capacity, greedy: !dump, batch: batch)
   scale, cap = %w[logit_scale final_logit_softcapping].map { |k| model.metadata.fetch("muse-glimmer.#{k}") }
   vocab_size = model.tensors.fetch('output.weight').dims.last
   with_groups(graphs) do |active|
@@ -47,7 +47,7 @@ begin
     first_graph, _, first_arena = active.first
     generated = pos = 0
     first = last = nil
-    profile = Hash.new(0.0) if ENV['CITRON_PROFILE']
+    profile = Hash.new(0.0) if ENV['CITRI_PROFILE']
     profiled = 0
     width = model.metadata.fetch('muse-glimmer.embedding_length')
     while pos < prefill
@@ -56,9 +56,9 @@ begin
       first_arena[(first_graph.input+count*width)*4, (batch-count)*width*4] = "\0" * ((batch-count)*width*4) if count < batch
       positions = ((pos...pos+count).to_a + [pos+count-1]*(batch-count)).pack('L<*')
       active[0...-1].each { |graph, _, arena| arena[graph.position*4, positions.bytesize] = positions }
-      Citron::Engine::MuseGlimmer15::RX7900XTX::Compute.check(Citron::Engine::MuseGlimmer15::RX7900XTX::Compute.run_chain(chain, active.size-1, 1))
+      Citri::Engine::MuseGlimmer15::RX7900XTX::Compute.check(Citri::Engine::MuseGlimmer15::RX7900XTX::Compute.run_chain(chain, active.size-1, 1))
       pos += count
-      if ENV['CITRON_PROFILE_PROMPT'] && count == batch
+      if ENV['CITRI_PROFILE_PROMPT'] && count == batch
         times = Hash.new(0.0)
         active[0...-1].each { |graph, ctx, _| graph.prompt_times(ctx).each { |name, ms| times[name] += ms } }
         times.sort_by { |_, ms| -ms }.each { |name, ms| warn 'prefill batch %-50s %8.3f ms' % [name, ms] }
@@ -73,7 +73,7 @@ begin
       position = [pos].pack('L<')
       active.each { |graph, _, arena| arena[graph.position*4, 4] = position }
       pos += 1
-      Citron::Engine::MuseGlimmer15::RX7900XTX::Compute.check(Citron::Engine::MuseGlimmer15::RX7900XTX::Compute.run_chain(chain, dump || pos >= ids.size ? active.size : active.size-1, 0))
+      Citri::Engine::MuseGlimmer15::RX7900XTX::Compute.check(Citri::Engine::MuseGlimmer15::RX7900XTX::Compute.run_chain(chain, dump || pos >= ids.size ? active.size : active.size-1, 0))
       if dump && pos > dump_from
         logits = active.last.last[graphs.last.output*4, vocab_size*4].unpack('e*')
         dump.write(logits.map { |x| cap*Math.tanh(x*scale/cap) }.pack('e*'))
@@ -86,9 +86,9 @@ begin
       if profile && generated.between?(1, 32)
         active.each { |graph, ctx, _| graph.gpu_times(ctx).each { |name, ms| profile[name] += ms } }
         profiled += 1
-        # CITRON_TICKS=1: the first layer group's dispatch timeline (start and
+        # CITRI_TICKS=1: the first layer group's dispatch timeline (start and
         # end in microseconds from the group's first dispatch) at token 16.
-        if ENV['CITRON_TICKS'] && generated == 16
+        if ENV['CITRI_TICKS'] && generated == 16
           graph, ctx, _ = active.first
           ticks = graph.gpu_ticks(ctx)
           origin = ticks.map { |_, start, _| start }.min
@@ -96,8 +96,8 @@ begin
         end
       end
       id = active.last.last[graphs.last.output*4, 4].unpack1('L<')
-      break if Citron::Engine::MuseGlimmer15::RX7900XTX::Vocab.eog?(vocab, id)
-      STDOUT.write(Citron::Engine::MuseGlimmer15::RX7900XTX::Vocab.piece(vocab, id))
+      break if Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.eog?(vocab, id)
+      STDOUT.write(Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.piece(vocab, id))
       STDOUT.flush
       last = clock
       first ||= last
@@ -115,5 +115,5 @@ begin
 ensure
   dump&.close
   rows&.close
-  Citron::Engine::MuseGlimmer15::RX7900XTX::Vocab.close(vocab) if vocab
+  Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.close(vocab) if vocab
 end

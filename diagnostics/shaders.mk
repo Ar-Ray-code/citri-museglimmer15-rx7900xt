@@ -1,4 +1,4 @@
-include ext/citron/engine/museglimmer15/rx7900xtx/shaders.mk
+include ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
 
 .PHONY: diagnostics
 DIAGNOSTIC_SHADERS = f32_matvec iq4_xs_matvec q8_matvec read_bandwidth matrix_peak

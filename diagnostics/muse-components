@@ -11,14 +11,14 @@
 # runs at the power limit, where the clock follows the data: removing a
 # component changes the clock of the rest (removing the small ops raises it
 # 7%), so its parts do not add up; time prefill with timestamps instead
-# (diagnostics/muse-completion with CITRON_PROFILE_PROMPT=1).
+# (diagnostics/muse-completion with CITRI_PROFILE_PROMPT=1).
 # The context holds POSITIONS tokens (default 2000) of TEXT (default
 # muse-components.txt, main's benchmark.md, repeated as needed). LIST=1 prints each schedule's dispatch
 # labels and counts instead; DROP=label[,label] (or all) times one removal.
-require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/muse_speculative'
-require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/native'
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative'
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/native'
 
-module Citron
+module Citri
   module ComponentDrop
     module_function
 
@@ -91,7 +91,7 @@ module Citron
   MuseDrafter.prepend(DrafterComponentDrop)
 end
 
-include Citron
+include Citri
 
 def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 def median(times) = times.sort[times.size/2]
@@ -211,7 +211,7 @@ end
 
 target_path, draft_path, *modes = ARGV
 abort "usage: #{$0} MODEL.gguf DRAFT.gguf [decode] [verify] [draft]" unless target_path && draft_path
-if (child = ENV['CITRON_COMPONENT_MODE'])
+if (child = ENV['CITRI_COMPONENT_MODE'])
   puts 'median %.3f' % measure(child, target_path, draft_path)
   exit
 end
@@ -222,7 +222,7 @@ if ENV['LIST'] || ENV['DROP']
 end
 
 def run_child(mode, labels, target_path, draft_path)
-  env = { 'CITRON_COMPONENT_MODE' => mode, 'DROP' => labels&.join(',') }
+  env = { 'CITRI_COMPONENT_MODE' => mode, 'DROP' => labels&.join(',') }
   out = IO.popen(env, [RbConfig.ruby, __FILE__, target_path, draft_path], err: File::NULL, &:read)
   Float(out[/median ([\d.]+)/, 1] || abort("#{mode} #{labels.inspect} failed"))
 end

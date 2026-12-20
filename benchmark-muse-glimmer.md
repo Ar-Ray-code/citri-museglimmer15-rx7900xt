@@ -1,19 +1,19 @@
-# Citron with Muse Glimmer 1.5 on the RX 7900 XTX
+# Citri with Muse Glimmer 1.5 on the RX 7900 XTX
 
 These measurements were taken on the `muse-glimmer` branch, from which this engine repository was split, on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
 
 ## Build and use
 
-Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned llama.cpp checkout merges upstream for the `muse-glimmer-1.5` projector type, while keeping its memory-mapped projector weights. The `citron` command comes from the core repository, checked out next to this one (see the README).
+Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned llama.cpp checkout merges upstream for the `muse-glimmer-1.5` projector type, while keeping its memory-mapped projector weights. The `citri` command comes from the core repository, checked out next to this one (see the README).
 
 ```sh
-../citron/bin/citron -I lib -e MuseGlimmer15/RX7900XTX -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+../citri/bin/citri -I lib -e MuseGlimmer15/RX7900XTX -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf < prompt.txt
-../citron/bin/citron -I lib -e MuseGlimmer15/RX7900XTX --listen 127.0.0.1:8080 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+../citri/bin/citri -I lib -e MuseGlimmer15/RX7900XTX --listen 127.0.0.1:8080 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
 ```
 
-`bin/citron-engine` takes the same model and sampling options for one generation with timings; `bin/citron-bench` runs it.
+`bin/citri-engine` takes the same model and sampling options for one generation with timings; `bin/citri-bench` runs it.
 
 - Plain text on stdin becomes one user turn in the chat template's format. `--reasoning low|medium|high|xhigh` sets the reasoning strength (8, 32, 256 or 512; default xhigh). Temperature, top-p and top-k default to the GGUF's (1.0, 0.95 and 64).
 - `--draft` decodes with DFlash2 at width 8 and a 0.35 confidence cutoff, greedy or sampled.
@@ -35,14 +35,14 @@ To reproduce, prepare `build/verifier/strata-english.prompt` and `strata-code.pr
 
 ```sh
 for kind in english code; do
-    ruby -Ilib -rcitron/engine/museglimmer15/rx7900xtx/muse_sampling -e '
-      m = Citron::Engine::MuseGlimmer15::RX7900XTX
+    ruby -Ilib -rcitri/engine/museglimmer15/rx7900xtx/muse_sampling -e '
+      m = Citri::Engine::MuseGlimmer15::RX7900XTX
       text = File.binread(ARGV[1]).force_encoding("UTF-8")[/<\|im_start\|>user\n(.*)<\|im_end\|>\n<\|im_start\|>assistant/m, 1]
       print m::MuseSampling.new(model: m::GGUF.new(ARGV[0]), reasoning: "low").format_prompt(text)
     ' "$model" "build/verifier/strata-$kind.prompt" > "build/verifier/muse-strata-$kind.prompt" || exit 1
     prompt=build/verifier/muse-strata-$kind.prompt
-    bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-ordinary"
-    bin/citron-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-dflash"
+    bin/citri-bench ordinary --model "$model" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-ordinary"
+    bin/citri-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-dflash"
 done
 ```
 
@@ -164,7 +164,7 @@ Per 512-token batch the projections are 25.8 T int8 ops: 191 ms at the peak cloc
 
 ### Where a 20K batch goes
 
-About 407 ms per batch (`CITRON_PROFILE_PROMPT=1`, with `CITRON_JOIN_ALL=1` to serialize the dispatches; the kernel benchmarks below agree):
+About 407 ms per batch (`CITRI_PROFILE_PROMPT=1`, with `CITRI_JOIN_ALL=1` to serialize the dispatches; the kernel benchmarks below agree):
 
 | Part | Measured | Floor | Limit |
 | --- | ---: | ---: | --- |
@@ -179,7 +179,7 @@ About 407 ms per batch (`CITRON_PROFILE_PROMPT=1`, with `CITRON_JOIN_ALL=1` to s
 
 ### Re-measured at `6536d61`
 
-The prompt batch has not changed since `3d2250d`: 18,619 tokens of this file prefill at 1,212 tokens/s with a 262,144-token context (1,264 with 32,768), and 93,008 tokens at 1,022, with or without the drafter. Timestamps (`CITRON_PROFILE=1 CITRON_PROFILE_PROMPT=1 CITRON_JOIN_ALL=1`, about 21K positions) put a 512-token batch at 446 ms, 424 ms uninstrumented: `muse_matrix_swiglu` 178 ms, the other projections 178 ms, full attention 51 ms, sliding attention 14.6 ms and the per-token ops 25 ms. Dispatches here take milliseconds, so timestamps cost about 1 ms per batch.
+The prompt batch has not changed since `3d2250d`: 18,619 tokens of this file prefill at 1,212 tokens/s with a 262,144-token context (1,264 with 32,768), and 93,008 tokens at 1,022, with or without the drafter. Timestamps (`CITRI_PROFILE=1 CITRI_PROFILE_PROMPT=1 CITRI_JOIN_ALL=1`, about 21K positions) put a 512-token batch at 446 ms, 424 ms uninstrumented: `muse_matrix_swiglu` 178 ms, the other projections 178 ms, full attention 51 ms, sliding attention 14.6 ms and the per-token ops 25 ms. Dispatches here take milliseconds, so timestamps cost about 1 ms per batch.
 
 Removing dispatches, as for decode, does not work here: the parts add up to 562 ms against 424, because the clock follows the data at the power limit. A batch runs at 2,550 MHz and 275 W; without the per-token ops (so the projections multiply garbage) it runs at 2,737 MHz at the same power. `muse_matrix_int8` on `ffn_down` alone runs at 71.6 T ops/s, 2,547 MHz and 273 W, while `diagnostics/bench-matrix-peak` (operands in registers) reaches 130 T ops/s at about 200 W. The projections' data movement (shared-memory staging, unpacking, loads) costs twice: issue slots, and the power that lowers the clock.
 
@@ -195,7 +195,7 @@ Where a projection's time goes, for 512 tokens at `e6814e3` (`diagnostics/bench-
 
 The matrix core runs at 95% of the matrix peak at its clock (about 2.42 GHz). Staging costs about 10% and the tile loads from shared memory about 5%, and they do not overlap the products: on RDNA3 the matrix instructions issue on the same SIMD. `ffn_down` and `attn_output` (6,656 rows, 208 workgroups) lose about 12% more in the partial second round: a workgroup uses 240 VGPRs and 39 KB of shared memory, so a WGP holds three, 144 on the card. Until `e6814e3` the stage fetch sat behind a branch, and the compiler waited for its loads at the join; fetching the last stage again instead gained 4-6% with bit-identical outputs, and prefill rose to 1,253 tokens/s at 18,619 tokens and 1,052 at 92,857. Double-buffering the stages in shared memory (64-column stages, one barrier per stage, 42 KB) was bit-identical but 5-10% slower: twice the barriers, and the compiler moved the prefetch below them.
 
-llama.cpp's Vulkan backend (upstream `a5377922f`, `llama-bench -dev Vulkan1 -fa 1`) is slower on the same checkpoint: 906-934 tokens/s for a 512- or 2,048-token batch at an empty context and 727-818 at 20,480, against Citron's 1,364 and 1,257.
+llama.cpp's Vulkan backend (upstream `a5377922f`, `llama-bench -dev Vulkan1 -fa 1`) is slower on the same checkpoint: 906-934 tokens/s for a 512- or 2,048-token batch at an empty context and 727-818 at 20,480, against Citri's 1,364 and 1,257.
 
 ### Changes
 
@@ -218,7 +218,7 @@ Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches alr
 
 ## Read rates on the RX 7900 XTX
 
-`bin/citron-bench memory` (see "Lane and stride measurements" in the Qwen4/RX7900XTX engine's benchmark.md) times one dispatch together with its submission and readback. Re-measured on 2026-12-19, its sequential vec4 layout gave 734.8 to 738.7 GB/s over four wave64 runs:
+`bin/citri-bench memory` (see "Lane and stride measurements" in the Qwen4/RX7900XTX engine's benchmark.md) times one dispatch together with its submission and readback. Re-measured on 2026-12-19, its sequential vec4 layout gave 734.8 to 738.7 GB/s over four wave64 runs:
 
 | Access pattern | Default wave64, GB/s | Requested wave32, GB/s |
 |---|---:|---:|
