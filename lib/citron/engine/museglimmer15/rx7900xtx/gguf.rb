@@ -17,7 +17,7 @@ class Citron::Engine::MuseGlimmer15::RX7900XTX
         count, keys = read(16).unpack('Q<2')
         keys.times do
           key = string
-          @metadata[key] = value(number(4), keep_array: key.start_with?('qwen4exp.', 'dflash.', 'muse-glimmer.'))
+          @metadata[key] = value(number(4), keep_array: key.start_with?('dflash.', 'muse-glimmer.'))
         end
         count.times do
           name = string

@@ -24,20 +24,21 @@ Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned ll
 
 ## Strata's frozen prompts
 
-The README's figures, at `7253c99`: each fresh process received one of [Strata's frozen 65,024-token trial-zero prompts](benchmark.md#reproduce-the-iq3_xxs-results) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes.
+The README's figures, at `7253c99`: each fresh process received one of Strata's frozen 65,024-token trial-zero prompts (see "Reproduce the IQ3_XXS results" in the Qwen4/RX7900XTX engine's benchmark.md) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | English | 1,154.3 | 42.90 | 1,148.6 | 103.71 | 3.27 |
 | Python | 1,145.3 | 42.92 | 1,147.5 | 143.24 | 4.55 |
 
-To reproduce, prepare `build/verifier/strata-english.prompt` and `strata-code.prompt` as in [benchmark.md](benchmark.md#reproduce-the-iq3_xxs-results), set `model` and `draft_gguf` to the Muse Glimmer target and drafter, and run:
+To reproduce, prepare `build/verifier/strata-english.prompt` and `strata-code.prompt` as in the Qwen4/RX7900XTX engine's benchmark.md, set `model` and `draft_gguf` to the Muse Glimmer target and drafter, and run:
 
 ```sh
 for kind in english code; do
-    ruby -Ilib -rcitron/muse_sampling -rcitron/gguf -e '
+    ruby -Ilib -rcitron/engine/museglimmer15/rx7900xtx/muse_sampling -e '
+      m = Citron::Engine::MuseGlimmer15::RX7900XTX
       text = File.binread(ARGV[1]).force_encoding("UTF-8")[/<\|im_start\|>user\n(.*)<\|im_end\|>\n<\|im_start\|>assistant/m, 1]
-      print Citron::MuseSampling.new(model: Citron::GGUF.new(ARGV[0]), reasoning: "low").format_prompt(text)
+      print m::MuseSampling.new(model: m::GGUF.new(ARGV[0]), reasoning: "low").format_prompt(text)
     ' "$model" "build/verifier/strata-$kind.prompt" > "build/verifier/muse-strata-$kind.prompt" || exit 1
     prompt=build/verifier/muse-strata-$kind.prompt
     bin/citron-bench ordinary --model "$model" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-ordinary"
@@ -74,7 +75,7 @@ A plain read kernel (each thread loads 4, 8 or 16 bytes per step, 256-thread wor
 
 Timestamps around each dispatch distort small ops. A dependent empty dispatch costs 0.6 us without them and 1.2-2 us with them, and the first op after a large projection shows 5-9 us because the timestamps charge it with the projection's drain; uninstrumented, an empty op after a 150 MB stream adds under 1 us. (The previous version of this section blamed evicted code and parameters; the same pipeline that had just run shows the same 5 us, so that was wrong.) Each component below is therefore the drop in uninstrumented time when its dispatches are removed from the schedule. The parts add up to the measured total, and removing every dispatch leaves the fixed host and submission cost.
 
-To reproduce, run `diagnostics/muse-components MODEL.gguf DRAFT.gguf [decode] [verify] [draft]`. It prints each component's drop, bytes, rate and floor, then the host share (every dispatch removed), the sum of the parts, and the projections and small ops each removed together. The context is 2,000 tokens of `benchmark.md`. `LIST=1` prints each schedule's dispatch labels, and `DROP=label,...` times one removal. The kernel ablations below use `diagnostics/shaders/tile_matvec_ablation.comp` and `muse_rows_ablation.comp`, built by `rake diagnostics`; the header of each file gives the `bench-muse-matrix` command. This harness times verification at 23.97 ms, but verification inside a math-low round measured 22.94 ms. The difference has not been examined.
+To reproduce, run `diagnostics/muse-components MODEL.gguf DRAFT.gguf [decode] [verify] [draft]`. It prints each component's drop, bytes, rate and floor, then the host share (every dispatch removed), the sum of the parts, and the projections and small ops each removed together. The context is 2,000 tokens of `diagnostics/muse-components.txt` (the main branch's benchmark.md, kept byte for byte). `LIST=1` prints each schedule's dispatch labels, and `DROP=label,...` times one removal. The kernel ablations below use `diagnostics/shaders/tile_matvec_ablation.comp` and `muse_rows_ablation.comp`, built by `rake diagnostics`; the header of each file gives the `bench-muse-matrix` command. This harness times verification at 23.97 ms, but verification inside a math-low round measured 22.94 ms. The difference has not been examined.
 
 ### Drafter fixes since `ce2f421`
 
@@ -217,7 +218,7 @@ Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches alr
 
 ## Read rates on the RX 7900 XTX
 
-`bin/citron-bench memory` (see [benchmark.md](benchmark.md#lane-and-stride-measurements-on-the-rx-7900-xtx)) times one dispatch together with its submission and readback. Re-measured on 2026-12-19, its sequential vec4 layout gave 734.8 to 738.7 GB/s over four wave64 runs:
+`bin/citron-bench memory` (see "Lane and stride measurements" in the Qwen4/RX7900XTX engine's benchmark.md) times one dispatch together with its submission and readback. Re-measured on 2026-12-19, its sequential vec4 layout gave 734.8 to 738.7 GB/s over four wave64 runs:
 
 | Access pattern | Default wave64, GB/s | Requested wave32, GB/s |
 |---|---:|---:|

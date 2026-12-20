@@ -1,21 +1,12 @@
 #version 450
-#ifdef QWEN4
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle_relative : require
-#extension GL_KHR_shader_subgroup_shuffle : require
-#endif
-#ifdef MUSE
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
-#endif
 layout(local_size_x = 64) in;
 layout(binding = 0, std430) buffer Arena { uint w[]; };
-#ifdef MUSE
 layout(binding = 0, std430) buffer HalfArena { float16_t halves[]; };
-#endif
 #ifdef PROMPT
 struct TokenParams { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; };
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
@@ -49,7 +40,7 @@ void select_token() {
 #else
 layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; } p;
 #endif
-#if defined(MUSE) && defined(PROMPT)
+#ifdef PROMPT
 // A pipeline specialized for one op (FIXED_OP-1) holds only that op's code,
 // which is what the first workgroups after a weight stream fetch from memory.
 layout(constant_id=0) const uint FIXED_OP=0;
@@ -68,12 +59,7 @@ float silu(float x) { return x * sigmoid(x); }
 #include "wave_sum64.glsl"
 // Qwen interleaves each head's query and gate. Muse Glimmer projects the
 // gate with its own matrix.
-#ifdef MUSE
 #define GATE_AT(head,dim) ((head)*(dim))
-#else
-#define GATE_AT(head,dim) (((head)*2+1)*(dim))
-#endif
-#ifdef MUSE
 // As below, eight elements' loads at a time (the strided loops waited for
 // each load), with the sum kept in the same order.
 void norm() {
@@ -95,15 +81,6 @@ void norm() {
         for (uint u=0; u<8; u++) if (t0+64*u<p.d) put(p.c+row*p.d+t0+64*u, x[u]*inv*g[u]);
     }
 }
-#else
-void norm() {
-    uint base = p.a + row*p.d;
-    float ss = 0;
-    for (uint t=lane; t<p.d; t+=64) { float x=readf(base+t); ss += x*x; }
-    float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
-    for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+row*p.f+t));
-}
-#endif
 void convolution() {
     if (idx >= p.e) return;
     uint hist = p.c + idx*3, filter_at = p.b + idx*4;
@@ -111,10 +88,6 @@ void convolution() {
     float val = x * readf(filter_at+3);
     for (uint t=0; t<3; ++t) val += readf(hist+t)*readf(filter_at+t);
     w[hist] = w[hist+1]; w[hist+1] = w[hist+2]; put(hist+2,x);
-#if defined(QWEN4) && defined(PROMPT)
-    if(p.m!=0 && token<p.n)
-        for(uint i=0;i<3;i++) w[p.m+3*idx+i]=w[hist+i];
-#endif
     put(p.d+idx,silu(val));
 }
 #ifdef PROMPT
@@ -144,14 +117,6 @@ void delta() {
     uint width=p.j, kh=p.k, head=row/width;
     uint q=p.a+(head%kh)*width, key=q+kh*width;
     float qscale,kscale,decay,beta;
-#ifdef QWEN4
-    if(OPCODE==34) {
-        qscale=readf(p.h+4*head);
-        kscale=readf(p.h+4*head+1);
-        decay=readf(p.h+4*head+2);
-        beta=readf(p.h+4*head+3);
-    } else
-#endif
     {
         float qs=0, ks=0;
         for(uint t=lane;t<width;t+=64) { float x=readf(q+t), y=readf(key+t); qs+=x*x; ks+=y*y; }
@@ -169,9 +134,6 @@ void delta() {
     for(uint t=lane;t<width;t+=64) {
         float next=readf(state+t)*decay+err*readf(key+t)*kscale;
         put(state+t,next); outval+=next*readf(q+t)*qscale;
-#if defined(QWEN4) && defined(PROMPT)
-        if(p.m!=0 && token<p.n) put(p.m+row*width+t,next);
-#endif
     }
     float total=sum64(outval);
     if(lane==0) put(p.g+row,total);
@@ -195,9 +157,6 @@ void delta_prepare() {
 // reads a (t, h, w) position per token: interleaved multimodal RoPE takes
 // rotary pair k's angle from component k%3. Text has t == h == w.
 void rope_norm() {
-#ifdef QWEN4
-    uvec3 rp=uvec3(w[p.g],w[p.g+1],w[p.g+2]);
-#endif
     uint dim=p.e, base=p.a+row*p.d, rot=p.f;
     float ss=0;
     for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
@@ -205,7 +164,6 @@ void rope_norm() {
     for(uint t=lane;t<dim;t+=64) {
         float x=readf(base+t)*readf(p.b+t)*inv;
         if(t<rot) {
-#ifdef MUSE
             // Rotate adjacent pairs (llama.cpp's NORM rotary layout), or with
             // j set the two halves (NEOX, the DFlash2 drafter's layout).
             bool neox=p.j!=0;
@@ -214,16 +172,6 @@ void rope_norm() {
             float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
             float y=readf(base+other)*readf(p.b+other)*inv;
             x=x*cos(theta)+(first_of_pair ? -y : y)*sin(theta);
-#else
-            uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
-#ifdef QWEN4
-            float theta=float(rp[pair%3])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
-#else
-            float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
-#endif
-            float y=readf(base+other)*readf(p.b+other)*inv;
-            x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
-#endif
         }
         put(p.c+row*dim+t,x);
     }
@@ -233,12 +181,8 @@ void cache_write() {
 #ifdef PROMPT
     if(token>0 && w[p.c]==w[p.c-1]) return;
 #endif
-#ifdef MUSE
     // e: the ring length of a sliding-window cache, or 0.
     uint off=row*32, base=p.b+((p.e==0 ? w[p.c] : w[p.c]%p.e)*p.d+row)*9;
-#else
-    uint off=row*32, base=p.b+(w[p.c]*p.d+row)*9;
-#endif
     if(lane<32) scratch[lane]=abs(readf(p.a+off+lane));
     barrier();
     for(uint s=16;s>0;s/=2) { if(lane<s) scratch[lane]=max(scratch[lane],scratch[lane+s]); barrier(); }
@@ -301,11 +245,7 @@ void finish_projection() {
 }
 // Merge the populated tiles and apply the query gate.
 void attention() {
-#ifdef MUSE
     uint dim=p.d, tiles=p.f, count=min(tiles,w[p.e]/16+1);
-#else
-    uint dim=p.d, tiles=p.f, count=w[p.e]/16+1;
-#endif
     uint base=p.a+row*tiles*(dim+2);
     float mx=readf(base+dim);
     for(uint i=1;i<count;i++) mx=max(mx,readf(base+i*(dim+2)+dim));
@@ -326,7 +266,6 @@ void attention_long() {
     uint dim=p.d, head=row/(dim/16), channel=(row%(dim/16))*16+lane%16;
     uint pos=w[p.e];
     if(pos<p.h) return;
-#ifdef MUSE
     // k set: tiles of a size derived from the batch's last position (word l)
     // and the ring length m (0 for a full cache), as muse_prompt_attention
     // sizes its splits.
@@ -336,9 +275,6 @@ void attention_long() {
         size=((slots+p.f-1)/p.f+31)/32*32;
     }
     uint part=lane/16, count=min(p.f,(pos-p.h)/size+1), stride=dim+2;
-#else
-    uint part=lane/16, count=min(p.f,(pos-p.h)/(p.g==0 ? 16 : p.g)+1), stride=dim+2;
-#endif
     uint base=p.a+head*p.f*stride;
     float mx=-1.0/0.0;
     for(uint i=lane;i<count;i+=64) mx=max(mx,readf(base+i*stride+dim));
@@ -368,16 +304,11 @@ void attention_long() {
             put(dst+channel,acc);
             if(channel==0) { put(dst+dim,mx); put(dst+dim+1,denom); }
         } else {
-#ifdef MUSE
             // The drafter's attention has no output gate.
             put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
-#else
-            put(p.c+head*dim+channel,acc/denom*sigmoid(readf(p.b+GATE_AT(head,dim)+channel)));
-#endif
         }
     }
 }
-#ifdef MUSE
 // Op 13's merge for prompt batches, which have few splits: one workgroup
 // per head covers all channels without barriers. Arguments as op 13.
 void merge_head() {
@@ -403,7 +334,6 @@ void merge_head() {
         put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
     }
 }
-#endif
 // One token, 256 router logits and eight selected experts. Break ties by
 // ascending expert ID. Normalizing the selected logits cancels the full
 // softmax denominator.
@@ -457,10 +387,6 @@ void argmax() {
     }
     if(lane==0) { put(p.b+row,candidates[0]); w[p.c+row]=expert_ids[0]; }
 }
-#ifdef QWEN4
-#include "qwen4_ops.glsl"
-#endif
-#ifdef MUSE
 #include "sampling_ops.glsl"
 // Scale the logits and apply the tanh softcap, in place.
 void softcap() {
@@ -643,12 +569,7 @@ void penalize() {
         put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-uintBitsToFloat(p.c));
     }
 }
-#endif
 void execute_token() {
-#ifdef QWEN4
-    if(p.op==8 && p.d==256 && p.e==8 && gl_SubgroupSize>=32) { route_qwen4(); return; }
-    if(p.op>=21) { qwen4_op(); return; }
-#endif
     switch(OPCODE) {
     case 0: norm(); break;
     case 1: convolution(); break;
@@ -677,7 +598,6 @@ void execute_token() {
         break;
     }
     case 11: argmax(); break;
-#ifdef MUSE
     case 23: softcap(); break;
     case 24: block_convolution(); break;
     case 26: quant_stats(); break;
@@ -690,12 +610,9 @@ void execute_token() {
     case 29: cache_q4(); break;
     case 32: top_candidates(); break;
     case 42: penalize(); break;
-#endif
     case 9: if(idx<p.e) put(p.d+idx,readf(p.a+idx)+sigmoid(readf(p.b))*readf(p.c+idx)); break;
-#ifdef MUSE
     // Add a weighted branch scaled by its RMS factor to the residual stream.
     case 10: if(idx<p.e) put(p.c+idx,readf(p.a+idx)+readf(p.b+idx)*readf(p.d)); break;
-#endif
     }
 }
 

@@ -13,7 +13,7 @@
 # 7%), so its parts do not add up; time prefill with timestamps instead
 # (diagnostics/muse-completion with CITRON_PROFILE_PROMPT=1).
 # The context holds POSITIONS tokens (default 2000) of TEXT (default
-# benchmark.md, repeated as needed). LIST=1 prints each schedule's dispatch
+# muse-components.txt, main's benchmark.md, repeated as needed). LIST=1 prints each schedule's dispatch
 # labels and counts instead; DROP=label[,label] (or all) times one removal.
 require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/muse_speculative'
 require_relative '../lib/citron/engine/museglimmer15/rx7900xtx/native'
@@ -99,7 +99,7 @@ def median(times) = times.sort[times.size/2]
 TAPS = [2, 14, 26, 38, 50]
 
 def context(vocab, positions)
-  text = File.binread(ENV['TEXT'] || File.expand_path('../benchmark.md', __dir__))
+  text = File.binread(ENV['TEXT'] || File.expand_path('muse-components.txt', __dir__))
   ids = Vocab.tokens(vocab, text)
   ids *= positions/ids.size + 1
   ids.first(positions)
