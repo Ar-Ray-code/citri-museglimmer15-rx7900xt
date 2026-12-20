@@ -15,7 +15,7 @@ This repository is the `MuseGlimmer15/RX7900XTX` engine of Citron. The `citron` 
 
 ## Build
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc` and SPIR-V Tools, and the Ruby `rack`, `rackup` and `webrick` gems. Clone the core repository next to this checkout, so that the engine finds it in `../citron` until the `citron` gem is installed, and run `rake chat_ui` there for the chat UI. Then build the engine:
+Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc` and SPIR-V Tools, and the Ruby `rack`, `rackup` and `webrick` gems. Clone the core repository next to this checkout, so that the engine finds it in `../citron` until the `citron` gem is installed, and run `rake chat_ui` there for the chat UI. To install the engine as a gem instead, run `rake gem` here and `gem install citron-museglimmer15-rx7900xtx-0.1.0.gem`, with the `citron` gem installed. Installing fetches the llama.cpp commit this release pins, with Git, and builds the engine with the tools above; `citron -e MuseGlimmer15/RX7900XTX` then needs no `-I`. From a checkout, build the engine:
 
 ```sh
 git submodule update --init

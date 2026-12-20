@@ -1,10 +1,16 @@
+ext = 'ext/citron/engine/museglimmer15/rx7900xtx'
+
 Gem::Specification.new do |s|
   s.name = 'citron-museglimmer15-rx7900xtx'
   s.version = '0.1.0'
   s.summary = 'Citron engine for Muse Glimmer 1.5 on the Radeon RX 7900 XTX (Vulkan, RDNA3)'
+  s.description = 'Installing builds the engine: it fetches the pinned llama.cpp commit and needs Git, CMake, ' \
+                  'C and C++ compilers with OpenMP, Vulkan headers and loader, and glslc.'
   s.authors = ['Kazuho Oku']
   s.license = 'MIT'
   s.required_ruby_version = '>= 3.2'
-  s.files = Dir['lib/**/*.rb', 'ext/**/*', 'shaders/**/*', 'src/**/*', 'Rakefile', 'LICENSE', 'README.md']
+  raise "Run rake gem to pin the submodules in #{ext}/submodules.pin" unless File.file?("#{ext}/submodules.pin")
+  s.files = Dir['lib/**/*.rb', "#{ext}/**/*", 'shaders/**/*', 'src/**/*', 'Rakefile', 'LICENSE', 'README.md']
+  s.extensions = ["#{ext}/extconf.rb"]
   s.add_dependency 'citron', '~> 0.1'
 end
