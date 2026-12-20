@@ -26,7 +26,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # sources: the word offsets of the five target taps (in tap order) in
     # the arenas bound at bindings 1 to 5.
-    def initialize(draft, target, capacity, sources:)
+    def initialize(draft, target, capacity, sources:, head_offset: nil)
       meta = draft.metadata
       expected = { 'block_count' => LAYERS, 'block_size' => BLOCK, 'attention.causal' => 0, 'conv_kernel_size' => 2,
                    'selector_rank' => RANK, 'selector_top_k' => CANDIDATES, 'attention.key_length' => 128,
@@ -37,6 +37,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       @target = target
       @sources = sources
+      @head_offset = head_offset
       raise ArgumentError, 'expected five tap sources' unless sources.size == LAYERS
       @taps = meta.fetch('dflash.target_layers')
       @mask = meta.fetch('tokenizer.ggml.mask_token_id')
@@ -126,8 +127,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       arena[(@input+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
       base, params, = @inject_schedule
       arena[base*4, params.bytesize] = params
-      offset, t, = @head
-      File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
+      if @head
+        offset, t, = @head
+        File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
+      end
       File.open(@model.path, 'rb') do |io|
         [[@predecessor, 'selector_predecessor.weight'], [@successor, 'selector_successor.weight']].each do |at, name|
           Weights.load(io, @model.tensors.fetch(name), arena+at*4, false)
@@ -228,13 +231,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       y = input_norm(x, nil, 'output_norm').last
       # The BF16 selector projection reads FP32 inputs.
       gate = matrix('selector_hidden', norm(x, 'output_norm', @emb))
-      offset, t, = weight('output.weight')
+      if @head_offset
+        t = @target.tensors.fetch('output.weight')
+        offset = @head_offset
+        head_shader = 'muse_verify_rows8_shared'
+      else
+        offset, t, = weight('output.weight')
+        head_shader = 'muse_verify_rows8'
+      end
       cols, = t.dims
       logits = reserve(8*@vocab)
-      # muse_verify_rows8 reads the 756 MB head once for the eight rows, as
-      # verification does.
+      # Read the target's 756 MB output head from binding 6 when shared,
+      # avoiding a duplicate copy in VRAM.
       params = [0, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, 8]
-      direct_variant('muse_verify_rows8', [projection_format(t), 0], params, @vocab/8, 1)
+      direct_variant(head_shader, [projection_format(t), 0], params, @vocab/8, 1)
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
       rows = PROPOSALS
       lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }

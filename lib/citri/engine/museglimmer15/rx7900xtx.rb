@@ -30,7 +30,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
       '--cache-sessions N' => 'Cached sessions including the active one (default 4)',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
-      '--cache-size MIB' => 'Prompt cache budget in MiB (default 1024)'
+      '--cache-size MIB' => 'Prompt cache budget in MiB (default 1024)',
+      '--prefill-batch N' => 'Prompt batch width: 128, 256, 384 or 512 (default 512)',
+      '--dflash2-width N' => 'DFlash2 block width including anchor: 2..8 (default 8)',
+      '--dflash2-confidence P' => 'DFlash2 draft confidence cutoff (default 0.35)',
+      '--enable-preload' => 'Load weights and compile GPU pipelines before listening (default off)'
     }
   end
 
@@ -40,7 +44,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # numbers and symbols.
   def initialize(model: Models::DEFAULT, context_size: 262_144, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
-                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 1024)
+                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 1024,
+                 prefill_batch: MuseGlimmer::RING_SLACK, dflash2_width: MusePromptCache::WIDTH,
+                 dflash2_confidence: MusePromptCache::CONFIDENCE, preload: false)
     @context_size = integer('context-size', context_size)
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
@@ -79,8 +85,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
+    pbatch = integer('prefill-batch', prefill_batch)
+    raise ArgumentError, 'prefill-batch must be 128, 256, 384 or 512' unless [128, 256, 384, 512].include?(pbatch)
+    dwidth = integer('dflash2-width', dflash2_width)
+    raise ArgumentError, 'dflash2-width must be between 2 and 8' unless dwidth.between?(2, 8)
+    dconf = Float(dflash2_confidence)
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
-                                 ram_mib: budget, storage: storage, images: @images, image_token: @image_token)
+                                 ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
+                                 prefill_batch: pbatch, dflash2_width: dwidth, dflash2_confidence: dconf)
+    @cache.warmup!(@defaults) if preload
   end
 
   def close

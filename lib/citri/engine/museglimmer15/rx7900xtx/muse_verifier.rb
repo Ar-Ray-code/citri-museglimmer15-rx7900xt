@@ -14,6 +14,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     attr_reader :tap
 
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
+    def head_weight_offset = @weights['output.weight']&.first
 
     def self.groups(model, capacity, taps:, batch:, candidates:, sampling:)
       count = model.metadata.fetch('muse-glimmer.block_count')
@@ -43,12 +44,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @tap = resolve.call(@tap) if @tap
     end
 
+    def prompt_partial_batches = [@batch, WIDTH_MODES.keys.max]
+    def max_verify_batch = WIDTH_MODES.keys.max
+
     def build_prompt_schedule
       widest = @batch
       super
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
       @verify = {}
-      WIDTH_MODES.each_key do |width|
+      WIDTH_MODES.keys.sort.reverse.each do |width|
         @batch = width
         super
         @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
@@ -195,6 +199,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The five tap groups' contexts and the word offsets of their feature
     # rows (row i of the last run at offset+i*width), in tap order.
     def tap_sources = @taps
+    def head_source = [@active.last[1], @active.last[0].head_weight_offset]
+    def arena_bytes = @active.sum { |g, _, _| g.arena_bytes }
 
     def verification_times(width)
       sums = Hash.new(0.0)

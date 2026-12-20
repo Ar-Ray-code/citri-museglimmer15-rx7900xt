@@ -11,9 +11,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     WIDTH = 8
     CONFIDENCE = 0.35
 
-    def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, **options)
+    def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil,
+                   prefill_batch: MuseGlimmer::RING_SLACK, dflash2_width: WIDTH, dflash2_confidence: CONFIDENCE, **options)
       super(capacity, **options)
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
+      @prefill_batch, @dflash2_width, @dflash2_confidence = prefill_batch, dflash2_width, dflash2_confidence
       @draft_model = GGUF.new(draft) if draft
     end
 
@@ -27,19 +29,28 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @lifetime = nil
     end
 
-    def bind(sampling, _prompt_tokens)
-      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
+    public def warmup!(sampling)
+      bind(sampling, 0)
+    end
+
+    private def bind(sampling, _prompt_tokens)
+      candidates = 64
       key = [candidates, sampling.presence_penalty, sampling.repetition_penalty]
       return if key == @configuration
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
-      MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, candidates: candidates,
+      MuseVerifier.open(@model, @capacity, taps: taps, batch: @prefill_batch, candidates: candidates,
                         sampling: sampling, gpu_index: @gpu_index, lifetime: @lifetime) do |target|
         @target = target
         target.set_images(@images, @image_token) if @images
         MuseDraft.open(@draft_model, @model, @capacity, target, lifetime: @lifetime) { |d| @drafter = d } if @draft_model
+        gib = 1024.0**3
+        t_gib = target.arena_bytes / gib
+        d_gib = @drafter ? @drafter.arena_bytes / gib : 0.0
+        warn format("citri: loaded on %s — target %.2f GiB, drafter %.2f GiB, total %.2f GiB (ctx=%d, batch=%d, dflash_w=%d, conf=%.2f)",
+                    target.device, t_gib, d_gib, t_gib + d_gib, @capacity, @prefill_batch, @dflash2_width, @dflash2_confidence)
       end
       @configuration = key
     end
@@ -74,8 +85,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @drafter&.inject(boundary, 0, 1, defer: true)
       timings&.finish_prompt
       if @drafter
-        MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, WIDTH, sampling, rng,
-                          Random.new(seed ^ 0x85ebca6b), CONFIDENCE, &emit)
+        MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, @dflash2_width, sampling, rng,
+                          Random.new(seed ^ 0x85ebca6b), @dflash2_confidence, &emit)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab, token)

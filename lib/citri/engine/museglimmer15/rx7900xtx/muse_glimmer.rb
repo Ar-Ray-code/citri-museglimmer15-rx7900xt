@@ -18,7 +18,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Prompt attention tiles cover this many positions.
     PROMPT_TILE = 2048
-    PROMPT_PARTIAL_BYTES = 64 * 1024**2
+    PROMPT_PARTIAL_BYTES = (ENV.fetch('CITRI_PROMPT_PARTIAL_MIB', '64').to_i) * 1024**2
+    DECODE_TARGET_TILES = ENV.fetch('CITRI_ATTN_TARGET_TILES', '96.0').to_f
 
     # Layer groups run prompt batches of `batch` tokens; the head runs one.
     # The head returns the greedy token, `candidates` top-k pairs of token
@@ -34,6 +35,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def initialize(model, layers, *args, batch: 1, candidates: 0, sampling: nil, **kwargs)
       raise ArgumentError, "prompt batches must be at most #{RING_SLACK} tokens" if batch > RING_SLACK
       @last_layer = layers.to_a.last
+      @ring_slack = [batch, 16].max
       @candidates, @sampling = candidates, sampling
       @norm_units = []
       @branch_ops = {}
@@ -137,7 +139,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_verify_rows8_shared muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -303,45 +305,61 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # a full cache in splits of FULL_SPLIT slots. Batches of up to 16 rows
     # (verification, the drafter's block) split the cache about 16 ways, so
     # that enough workgroups share the work; shorter ones pad to 16 rows.
-    FULL_SPLIT = 8192
-    SHORT_SPLITS = 32
-    def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
-    def prompt_split(args)
+    FULL_SPLIT = ENV.fetch('CITRI_FULL_SPLIT', '8192').to_i
+    SHORT_SPLITS = ENV.fetch('CITRI_SHORT_SPLITS', '32').to_i
+    def matrix_prompt_attention?(b = @batch) = (b % 16).zero? || b < 16
+    def prompt_split(args, b = @batch)
       positions = args[10].zero? ? @capacity : args[10]
-      return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch <= 16
+      return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if b <= 16
       return args[10] unless args[10].zero?
-      matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
+      matrix_prompt_attention?(b) ? FULL_SPLIT : PROMPT_TILE
     end
-    def prompt_tiles(args) = ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
-    def prompt_partial_stride(args) = args[6] * args[7] * prompt_tiles(args) * (args[5] + 2)
+    def prompt_tiles(args, b = @batch) = ((args[10].zero? ? @capacity : args[10]) + prompt_split(args, b) - 1) / prompt_split(args, b)
+    def prompt_partial_stride(args, b = @batch) = args[6] * args[7] * prompt_tiles(args, b) * (args[5] + 2)
+    def prompt_partial_slots(args, b = @batch)
+      stride = prompt_partial_stride(args, b)
+      slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, b)
+      slots = [slots / 16 * 16, 16].max if matrix_prompt_attention?(b)
+      [stride, slots]
+    end
+    def prompt_partial_batches = [@batch]
+    def max_verify_batch = @batch
 
     # The prompt parameters follow the arena's last reservation, so reserve
-    # the prompt-only buffers before scheduling.
+    # the prompt-only buffers before scheduling. Pool attention partials and
+    # verification peak buffers across schedules, omit unused verify_stats, and
+    # allocate gate_up_rows only for non-fused fallbacks.
     def prepare_prompt_workspace
-      @gate_up_rows = {}
-      @swiglu_stats = {}
-      @verify_stats = {}
-      @verify_peaks = {}
-      @prompt_partials = {}
-      @dispatches.each do |kernel, _, args|
-        next unless kernel.is_a?(Integer)
-        if kernel == 1
-          stride = prompt_partial_stride(args)
-          @prompt_partials[stride] ||= begin
-            slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, @batch)
-            slots = [slots / 16 * 16, 16].max if matrix_prompt_attention?
-            buffer = reserve(stride * slots)
-            @strides[buffer] = stride
-            @partial_slots[buffer] = slots
-            buffer
+      @gate_up_rows ||= {}
+      @swiglu_stats ||= {}
+      @verify_peaks ||= {}
+      unless defined?(@prompt_partial_pool)
+        max_words = 0
+        @dispatches.each do |kernel, _, args|
+          next unless kernel == 1
+          prompt_partial_batches.each do |b|
+            stride, slots = prompt_partial_slots(args, b)
+            words = stride * slots
+            max_words = words if words > max_words
           end
-        elsif kernel >= KERNELS.size && !args[5].zero?
-          rows = args[9]
-          @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
-          @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
-          @verify_stats[rows] ||= reserve(rows/4*@batch).tap { |b| @strides[b] = rows/4 }
-          # Zero at setup; muse_verify_int8 clears them after each use.
-          @verify_peaks[rows] ||= reserve(64*@batch).tap { |b| @strides[b] = 64; @zero << [b, 64*@batch] }
+        end
+        @prompt_partial_pool = max_words.positive? ? reserve(max_words) : nil
+        @prompt_partial_pool_words = max_words
+      end
+      @dispatches.each do |kernel, _, args|
+        next unless kernel.is_a?(Integer) && kernel >= KERNELS.size && !args[5].zero?
+        rows = args[9]
+        if (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero?
+          needs_fallback = ENV['CITRI_MUSE_SWIGLU'] == '0' || ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 256).nonzero?
+          if needs_fallback
+            @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
+          else
+            @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
+          end
+        elsif @batch.between?(2, 16)
+          # Zero at setup; muse_verify_int8 / muse_verify_rows clear them after each use.
+          vb = [max_verify_batch, @batch].max
+          @verify_peaks[rows] ||= reserve(64*vb).tap { |b| @strides[b] = 64; @zero << [b, 64*vb] }
         end
       end
     end
@@ -350,8 +368,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # positions, for as many tokens at a time as the partials allow.
     def schedule_prompt_attention(groups, args, heads, merge)
       tiles = prompt_tiles(args)
-      partial = @prompt_partials.fetch(prompt_partial_stride(args))
-      slots = @partial_slots.fetch(partial)
+      stride, slots = prompt_partial_slots(args)
+      partial = @prompt_partial_pool or raise 'missing prompt partial pool'
+      @strides[partial] = stride
+      @partial_slots[partial] = slots
       if matrix_prompt_attention?
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
         heads_total = kvheads * repeat
@@ -572,7 +592,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       gate = matrix('attn_gate', x)
       sliding = sliding?(@layer)
       window = sliding ? meta('attention.sliding_window') : 0
-      ring = sliding ? [@capacity, window + RING_SLACK].min : 0
+      ring = sliding ? [@capacity, window + @ring_slack].min : 0
       rot = sliding ? meta('rope.dimension_count') : 0
       freq = sliding ? meta('rope.freq_base_swa') : meta('rope.freq_base')
       blocks = kvheads * dim / 32
@@ -590,7 +610,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # the merge short while about 96 tiles per group of eight query heads
       # stay busy.
       positions = sliding ? ring : @capacity
-      chunks = ((positions + 31) / 32 / 96.0).ceil.clamp(1, 8)
+      chunks = ((positions + 31) / 32 / DECODE_TARGET_TILES).ceil.clamp(1, 8)
       tiles = (positions + 32*chunks - 1) / (32*chunks)
       stride = heads * tiles * (dim + 2)
       # Layers run in order, so a group's layers share one workspace per size.

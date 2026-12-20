@@ -179,7 +179,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
     rc = vkEnumeratePhysicalDevices(instance, &count, devices);
     if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) { free(devices); return rc; }
-    int best = -1, best_rank = 3;
+    int best = -1, best_rank = 4;
     for (uint32_t i = 0; i < count; ++i) {
         if (index >= 0 && i != (uint32_t)index) continue;
         VkPhysicalDeviceProperties p;
@@ -190,7 +190,8 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
                          "Vulkan GPU %u is %s. Citri requires an RDNA3 Radeon.", i, p.deviceName);
             continue;
         }
-        int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
+        int rank = strstr(p.deviceName, "7900 XTX") ? 0 : strstr(p.deviceName, "7900 XT") ? 1 :
+                   p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 3;
         if (rank < best_rank) { best = (int)i; best_rank = rank; *props = p; }
     }
     if (best >= 0) {

@@ -70,7 +70,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def target(row)
-      ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
+      pairs = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).first(@top_k)
+      ids, logits = pairs.transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 

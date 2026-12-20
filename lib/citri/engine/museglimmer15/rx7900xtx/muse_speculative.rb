@@ -15,10 +15,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # save and restore its K/V rings.
     def self.open(draft, target, capacity, verifier, lifetime: nil)
       contexts, offsets = verifier.tap_sources.transpose
-      graph = MuseDrafter.new(draft, target, capacity, sources: offsets)
+      share_head = ENV['CITRI_SHARE_HEAD'] != '0'
+      head_ctx, head_offset = share_head ? verifier.head_source : [nil, nil]
+      graph = MuseDrafter.new(draft, target, capacity, sources: offsets, head_offset: head_offset)
       embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
       lifetime&.defer { embedding.close }
-      graph.run(resident: true, shared: contexts, lifetime: lifetime) do |ctx, arena, _|
+      shared = head_ctx ? contexts + [head_ctx] : contexts
+      graph.run(resident: true, shared: shared, lifetime: lifetime) do |ctx, arena, _|
         yield new(graph, ctx, arena, embedding)
       end
     ensure
@@ -26,6 +29,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def state_bytes = @graph.zero.sum { |_, words| words*4 }
+    def arena_bytes = @graph.arena_bytes
 
     # The K/V rings after the committed rows, including a deferred set, as
     # [ranges, nil] for the prompt cache.
