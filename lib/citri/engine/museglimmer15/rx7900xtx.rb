@@ -1,5 +1,6 @@
 require_relative 'rx7900xtx/base'
 require_relative 'rx7900xtx/core'
+require_relative 'rx7900xtx/models'
 require_relative 'rx7900xtx/images'
 require_relative 'rx7900xtx/muse_chat'
 require_relative 'rx7900xtx/muse_prompt_cache'
@@ -9,11 +10,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   def self.valid_options
     {
-      '-m, --model PATH' => 'Target GGUF (required)',
+      '-m, --model SPEC' => "#{Models::PRESETS.keys.join(' or ')}, downloaded from the Hugging Face Hub, or a local GGUF (default #{Models::DEFAULT})",
       '--context-size N' => 'Context capacity in tokens (default 262144)',
       '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
-      '--draft FILE' => 'Use the DFlash drafter GGUF (default off)',
-      '--mmproj FILE' => 'Accept images, encoded with this vision projector GGUF (default off)',
+      '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
+      '--disable-draft' => 'Decode without a drafter',
+      '--mmproj FILE' => 'Accept images, encoded with this vision projector GGUF (default: the preset\'s)',
+      '--disable-vision' => 'Accept no images',
       '--model-id NAME' => 'Model ID reported by the API (default: the GGUF general.name)',
       '--max-output-tokens N' => 'Output token cap (default remaining context)',
       '--seed N' => 'Sampling seed (default random per request)',
@@ -35,10 +38,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   # Options arrive as strings from the command line; Ruby callers may pass
   # numbers and symbols.
-  def initialize(model:, context_size: 262_144, gpu: nil, draft: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
+  def initialize(model: Models::DEFAULT, context_size: 262_144, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 1024)
     @context_size = integer('context-size', context_size)
+    raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
+    raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
+    model, draft, mmproj = Models.resolve(model, draft, vision, mmproj)
     gpu_index = integer('gpu', gpu) if gpu
     raise ArgumentError, 'GPU index must be nonnegative' if gpu_index&.negative?
     raise ArgumentError, 'draft file not found' if draft && !File.file?(draft)

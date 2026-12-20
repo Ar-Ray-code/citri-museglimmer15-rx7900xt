@@ -27,14 +27,13 @@ rake
 The launcher in the core checkout loads this engine with `-I lib -e MuseGlimmer15/RX7900XTX`.
 
 ```sh
-../citri/bin/citri -I lib -e MuseGlimmer15/RX7900XTX --listen -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+../citri/bin/citri -I lib -e MuseGlimmer15/RX7900XTX --listen
 ```
 
+- The first start downloads Meta's [Muse Glimmer 1.5 30B GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) into the Hugging Face cache, as llama.cpp does: the INT4 model (15.7 GB), its DFlash2 drafter (1.9 GB) and its vision projector (1.7 GB). Later starts reuse them, and offline starts use the cache. `-m meta:int4` names this default; `-m FILE` runs a local GGUF instead.
+- DFlash2 speculative decoding and image input are on by default. `--disable-draft` and `--disable-vision` turn them off; `--draft FILE` and `--mmproj FILE` use local files.
 - `--listen` serves the OpenAI-compatible endpoint and the chat UI at `http://127.0.0.1:8080/`; `--listen 9000` or `--listen HOST:PORT` choose another address. Without `--listen`, the prompt on stdin is sent as one user message; the answer goes to stdout and the reasoning to stderr.
-- Add `--draft` with the DFlash2 drafter for speculative decoding.
 - The server renders chats with the model's own template, returns its reasoning and tool calls, and keeps sessions in the prompt cache.
-- For image input, add `--mmproj` with the model's projector.
 - The default context is 262,144 tokens. With the drafter and the projector the server uses 22.8 GiB of VRAM.
 - `../citri/bin/citri -I lib -e MuseGlimmer15/RX7900XTX --help` lists the engine's options.
 - `bin/citri-engine` runs one generation with timings, for benchmarks and profiling; `bin/citri-bench` uses it.
