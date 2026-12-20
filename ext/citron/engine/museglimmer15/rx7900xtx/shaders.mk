@@ -8,7 +8,7 @@ build:
 LLAMA_SRC = deps/llama.cpp
 all: build/iq-tables.bin
 
-build/iq-tables: ext/citron/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
+build/iq-tables: ext/citron/engine/museglimmer15/rx7900xtx/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
 	$(CC) $(CFLAGS) -I$(LLAMA_SRC)/ggml/src $< -o $@
 
 build/iq-tables.bin: build/iq-tables
